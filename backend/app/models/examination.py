@@ -46,6 +46,15 @@ class Examination(Base):
     urgent_referral_reason = Column(Text, nullable=True)
     referral_urgency = Column(String(32), nullable=True) # "EMERGENCY_IMMEDIATE", "URGENT_24H", "ROUTINE_CLINIC"
     
+    # Clinical Workflow State Machine
+    workflow_state = Column(JSON, nullable=True)  # Serialized ClinicalWorkflowManager state
+
+    # Operator Validation & Assessment Decision
+    operator_validation = Column(JSON, nullable=True)  # {decision, reason, corrections, timestamp}
+    assessment_decision = Column(JSON, nullable=True)   # {decision, confidence, reason, conflicts}
+    practitioner_verification = Column(JSON, nullable=True)  # {clinician_name, license, impression, plan, verified_at}
+    follow_up_plan = Column(JSON, nullable=True)  # {follow_up_date, type, instructions, reassessment_items}
+    
     # Structured Clinical Assessment
     clinical_summary = Column(Text, nullable=True)
     disclaimer = Column(

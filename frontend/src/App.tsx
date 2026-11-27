@@ -7,10 +7,13 @@ import type { Examination, PatientCalibration, Point3D, PointAnalysis, PainPathA
 import type { DoctorExamDirective } from './utils/doctorExamKinematics';
 import {
   createExamination,
-  getExamination,
   submitStepJson,
   submitStepFormData,
   analyzePainPath,
+  validateMeasurement,
+  evaluateAssessmentDecision,
+  verifyByPractitioner,
+  scheduleFollowUp,
 } from './services/api';
 import {
   Stethoscope,
@@ -34,27 +37,9 @@ export const App: React.FC = () => {
   const [isReportOpen, setIsReportOpen] = useState<boolean>(false);
   const [selectedDoctorDirective, setSelectedDoctorDirective] = useState<DoctorExamDirective>('STAND_NEUTRAL');
 
-  // Restore existing active examination on page reload or reconnect
+  // Always start fresh on page load waiting for operator 3D pain point selection
   useEffect(() => {
-    const savedExamId = localStorage.getItem('active_examination_id');
-    if (savedExamId && !examination) {
-      getExamination(savedExamId)
-        .then((exam) => {
-          if (exam) {
-            setExamination(exam);
-            if (exam.selected_region) setSelectedRegion(exam.selected_region);
-            if (exam.affected_side) setAffectedSide(exam.affected_side as 'RIGHT' | 'LEFT');
-            if (exam.patient_calibration) setPatientCalibration(exam.patient_calibration);
-            if (exam.selected_point) setSelectedPoint(exam.selected_point);
-            if (exam.selected_points && exam.selected_points.length > 0) setSelectedPoints(exam.selected_points);
-            if (exam.point_analysis) setPointAnalysis(exam.point_analysis);
-            if (exam.pain_path_analysis) setPainPathAnalysis(exam.pain_path_analysis);
-          }
-        })
-        .catch((err) => {
-          console.warn('Could not restore previous examination session:', err);
-        });
-    }
+    localStorage.removeItem('active_examination_id');
   }, []);
 
   // Sync active exam ID to localStorage
@@ -286,6 +271,82 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleValidateMeasurement = async (
+    decision: 'ACCEPT' | 'REJECT' | 'UNCERTAIN',
+    reason: string
+  ) => {
+    if (!examination) return;
+    setIsSubmitting(true);
+    try {
+      const latestMeasId = examination.measurements?.slice(-1)[0]?.id;
+      const res = await validateMeasurement(examination.id, {
+        decision,
+        reason,
+        measurement_id: latestMeasId,
+      });
+      setExamination(res.examination);
+    } catch (err: any) {
+      alert(`Validation error: ${err.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleEvaluateAssessment = async (
+    forceDecision?: 'RELIABLE' | 'CONFLICTING' | 'UNSAFE'
+  ) => {
+    if (!examination) return;
+    setIsSubmitting(true);
+    try {
+      const res = await evaluateAssessmentDecision(examination.id, {
+        force_decision: forceDecision,
+      });
+      setExamination(res.examination);
+      if (res.examination.status === 'COMPLETED' && res.assessment_decision?.decision === 'RELIABLE') {
+        setIsReportOpen(true);
+      }
+    } catch (err: any) {
+      alert(`Assessment error: ${err.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handlePractitionerVerify = async (payload: {
+    clinician_name: string;
+    clinician_license: string;
+    diagnostic_impression: string;
+    recommended_plan: string;
+    approved: boolean;
+  }) => {
+    if (!examination) return;
+    setIsSubmitting(true);
+    try {
+      const res = await verifyByPractitioner(examination.id, payload);
+      setExamination(res.examination);
+    } catch (err: any) {
+      alert(`Verification error: ${err.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleScheduleFollowUp = async (days: number, notes: string) => {
+    if (!examination) return;
+    setIsSubmitting(true);
+    try {
+      const res = await scheduleFollowUp(examination.id, {
+        follow_up_days: days,
+        notes,
+      });
+      setExamination(res.examination);
+    } catch (err: any) {
+      alert(`Follow-up error: ${err.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleResetSession = () => {
     if (confirm('Start a new physical examination session? Current progress will be archived.')) {
       localStorage.removeItem('active_examination_id');
@@ -382,10 +443,6 @@ export const App: React.FC = () => {
             onSelectDoctorDirective={setSelectedDoctorDirective}
             onCalibratePatient={(calib) => {
               setPatientCalibration(calib);
-              if (calib.detected_body_part) {
-                setSelectedRegion(calib.detected_body_part.region_id);
-                setAffectedSide(calib.detected_body_part.side === 'BILATERAL' ? 'RIGHT' : calib.detected_body_part.side);
-              }
             }}
             onResetCalibration={() => setPatientCalibration(null)}
             onStartExam={handleStartExam}
@@ -406,6 +463,10 @@ export const App: React.FC = () => {
               setPointAnalysis(null);
             }}
             onClearPoints={handleClearPoints}
+            onValidateMeasurement={handleValidateMeasurement}
+            onEvaluateAssessment={handleEvaluateAssessment}
+            onPractitionerVerify={handlePractitionerVerify}
+            onScheduleFollowUp={handleScheduleFollowUp}
           />
         </div>
 

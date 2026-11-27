@@ -148,6 +148,37 @@ class StepSubmissionRequest(BaseModel):
     # For demo or synthetic tests:
     use_synthetic_kinematic_demo: Optional[bool] = False
 
+
+# --- Clinical Workflow Pipeline Schemas ---
+
+class OperatorValidationRequest(BaseModel):
+    decision: str = Field(..., description="ACCEPT, REJECT, or UNCERTAIN")
+    reason: Optional[str] = ""
+    corrections: Optional[Dict[str, Any]] = None
+    measurement_id: Optional[str] = None
+
+
+class AssessmentDecisionRequest(BaseModel):
+    force_decision: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class PractitionerVerificationRequest(BaseModel):
+    clinician_name: str
+    clinician_license: str
+    diagnostic_impression: str
+    recommended_plan: str
+    verified_findings: Optional[List[str]] = None
+    modifications: Optional[str] = None
+    approved: bool = True
+
+
+class FollowUpRequest(BaseModel):
+    follow_up_days: Optional[int] = None
+    notes: Optional[str] = None
+    reassessment_items: Optional[List[str]] = None
+
+
 class ExaminationDetailResponse(BaseModel):
     id: str
     patient_id: str
@@ -173,6 +204,11 @@ class ExaminationDetailResponse(BaseModel):
     referral_urgency: Optional[str] = None
     clinical_summary: Optional[str] = None
     disclaimer: str
+    workflow_state: Optional[Dict[str, Any]] = None
+    operator_validation: Optional[Dict[str, Any]] = None
+    assessment_decision: Optional[Dict[str, Any]] = None
+    practitioner_verification: Optional[Dict[str, Any]] = None
+    follow_up_plan: Optional[Dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
     

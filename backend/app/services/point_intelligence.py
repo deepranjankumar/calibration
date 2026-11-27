@@ -103,106 +103,57 @@ class AnatomicalPointAnalyzer:
     @staticmethod
     def _enrich_with_cloud_llm(result: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Queries Ollama Cloud API (using settings.OLLAMA_MODEL e.g. nemotron-3-nano:30b)
-        to dynamically enrich the point analysis with differential diagnosis, pearls, and questions.
-        Includes a 3.5s timeout with silent fallback so local rules always succeed instantly.
+        Queries Ollama LLM via DynamicQuestionEngine to dynamically generate
+        diagnostic questions (replacing static questions when online), differential diagnoses,
+        clinical pearls, and tailored movement instructions. Silently falls back if offline.
         """
-        base_url = getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434")
-        api_key = getattr(settings, "OLLAMA_CLOUD_API", None)
+        from app.services.dynamic_question_engine import dynamic_question_engine
+
         diffs = result.get("clinical_decisions", {}).get("differential_diagnosis", [])
         pearl = result.get("clinical_decisions", {}).get("clinical_pearl", "")
+        structures = result.get("anatomical_structures", {})
+        region_disp = result.get("display_name", result.get("region_id", "Target Region"))
+        side = result.get("side", "RIGHT")
 
-        is_local = "localhost" in base_url or "127.0.0.1" in base_url
-        if not api_key and not is_local:
+        dyn = dynamic_question_engine.generate_initial_clinical_questions(
+            region_name=region_disp,
+            side=side,
+            anatomical_structures=structures,
+        )
+        if not dyn:
             result["cloud_ai_insights"] = {
-                "model_used": "Built-in Clinical Knowledge Engine",
+                "model_used": "Built-in Clinical Knowledge Engine (LLM Fallback)",
                 "differential_diagnosis": diffs,
                 "clinical_pearl": pearl,
                 "targeted_treatment_insight": "Evidence-based regional protocol active.",
-                "status": "LOCAL_ENGINE"
+                "status": "OFFLINE_FALLBACK",
             }
             return result
 
-        try:
-            pt = result.get("point", {})
-            structures = result.get("anatomical_structures", {})
-            prompt = (
-                f"Patient pinpointed 3D coordinates: x={pt.get('x', 0):.2f}, y={pt.get('y', 0):.2f}, z={pt.get('z', 0):.2f}. "
-                f"Region: {result.get('display_name')}, Aspect: {result.get('aspect')}. "
-                f"Suspected tissue: {structures.get('primary_muscle')}, Nerve: {structures.get('innervation')}. "
-                "Provide a JSON object with: "
-                "1. differential_diagnosis: list of 3-4 specific clinical conditions, "
-                "2. clinical_pearl: high-yield 1-sentence physical exam tip for this location, "
-                "3. dynamic_questions: list of 2 diagnostic questions with prompt_en and prompt_hi (in natural Hindi), "
-                "4. targeted_treatment_insight: 1-sentence recovery recommendation."
-            )
-            req_data = {
-                "model": settings.OLLAMA_MODEL,
-                "messages": [
-                    {"role": "system", "content": "You are a clinical orthopedic and physical examination AI. Output valid JSON only."},
-                    {"role": "user", "content": prompt}
-                ],
-                "format": "json",
-                "stream": False
-            }
-            url = f"{settings.OLLAMA_BASE_URL}/api/chat"
-            headers = {"Content-Type": "application/json"}
-            if api_key and not is_local:
-                headers["Authorization"] = f"Bearer {api_key}"
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(req_data).encode("utf-8"),
-                headers=headers
-            )
-            with urllib.request.urlopen(req, timeout=12.0) as resp:
-                resp_json = json.loads(resp.read().decode("utf-8"))
-                content = resp_json.get("message", {}).get("content", "").strip()
-                if "```json" in content:
-                    content = content.split("```json", 1)[1].split("```", 1)[0]
-                elif "```" in content:
-                    content = content.split("```", 1)[1].split("```", 1)[0]
-                content = content.strip()
-                try:
-                    parsed = json.loads(content)
-                except Exception:
-                    parsed = {}
+        model_diffs = dyn.get("differential_diagnosis") or diffs
+        if not isinstance(model_diffs, list) or len(model_diffs) == 0:
+            model_diffs = diffs
+        model_pearl = dyn.get("clinical_pearl") or pearl
 
-                model_diffs = parsed.get("differential_diagnosis", [])
-                if not isinstance(model_diffs, list) or len(model_diffs) == 0:
-                    model_diffs = diffs
+        result["cloud_ai_insights"] = {
+            "model_used": f"{settings.OLLAMA_MODEL} (Dynamic AI Doctor)",
+            "differential_diagnosis": model_diffs,
+            "clinical_pearl": model_pearl,
+            "targeted_treatment_insight": "Live dynamic clinical questioning active.",
+            "status": "ONLINE",
+        }
 
-                model_pearl = parsed.get("clinical_pearl", "") or pearl
-                model_insight = parsed.get("targeted_treatment_insight", "") or "Evidence-based regional protocol active."
+        # Replace static diagnostic questions with dynamically generated LLM questions
+        if dyn.get("diagnostic_questions"):
+            result["clinical_decisions"]["diagnostic_questions"] = dyn["diagnostic_questions"]
 
-                result["cloud_ai_insights"] = {
-                    "model_used": f"{settings.OLLAMA_MODEL} (Local Free Ollama)",
-                    "differential_diagnosis": model_diffs,
-                    "clinical_pearl": model_pearl,
-                    "targeted_treatment_insight": model_insight,
-                    "status": "ONLINE"
-                }
-
-                # If cloud AI returned additional dynamic questions, enrich diagnostic_questions
-                extra_q = parsed.get("dynamic_questions", [])
-                if isinstance(extra_q, list) and len(extra_q) > 0:
-                    existing_prompts = {q.get("prompt_en") for q in result["clinical_decisions"]["diagnostic_questions"]}
-                    for eq in extra_q:
-                        if isinstance(eq, dict) and eq.get("prompt_en") and eq.get("prompt_en") not in existing_prompts:
-                            result["clinical_decisions"]["diagnostic_questions"].append({
-                                "id": f"Q_LLM_{len(result['clinical_decisions']['diagnostic_questions']) + 1}",
-                                "prompt_en": eq.get("prompt_en"),
-                                "prompt_hi": eq.get("prompt_hi")
-                            })
-
-        except Exception as e:
-            logger.info(f"Ollama Cloud API offline, unbilled, or timeout ({e}), using built-in clinical engine.")
-            result["cloud_ai_insights"] = {
-                "model_used": "Built-in Clinical Knowledge Engine",
-                "differential_diagnosis": diffs,
-                "clinical_pearl": pearl,
-                "targeted_treatment_insight": "Evidence-based regional protocol active.",
-                "status": "OFFLINE_FALLBACK"
-            }
+        # Enrich red flag question if LLM generated valid English + Devanagari Hindi
+        rf_dyn = dyn.get("red_flag")
+        if isinstance(rf_dyn, dict) and rf_dyn.get("question_en") and rf_dyn.get("question_hi"):
+            result["clinical_decisions"]["red_flags"]["question_en"] = rf_dyn["question_en"]
+            result["clinical_decisions"]["red_flags"]["question_hi"] = rf_dyn["question_hi"]
+            if rf_dyn.get("condition"):
+                result["clinical_decisions"]["red_flags"]["condition"] = rf_dyn["condition"]
 
         return result
 
@@ -1224,8 +1175,14 @@ class AnatomicalPointAnalyzer:
 
         steps: List[ProtocolStepDef] = [rf_step]
 
-        # Diagnostic question steps
+        # Diagnostic question steps (use LLM dynamic choices when available)
         for i, q in enumerate(decisions.get("diagnostic_questions", []), 1):
+            q_choices = q.get("choices") or [
+                {"value": "SUDDEN_HIGH_IMPACT", "label": "Sudden sharp onset during high-intensity or explosive movement"},
+                {"value": "BLUNT_TRAUMA_CONTUSION", "label": "Direct blunt impact or collision (contusion)"},
+                {"value": "GRADUAL_OVERUSE", "label": "Gradual repetitive overuse or postural strain"},
+                {"value": "NOCTURNAL_REST_ACHE", "label": "Constant dull ache, worse at night or with rest"}
+            ]
             steps.append(
                 ProtocolStepDef(
                     step_id=f"SYMPTOM_DIAGNOSTIC_{i}_{point_analysis['region_id']}",
@@ -1235,14 +1192,7 @@ class AnatomicalPointAnalyzer:
                     patient_question=q["prompt_en"],
                     patient_question_hi=q.get("prompt_hi"),
                     action_type="QUESTION_CHOICE",
-                    input_config={
-                        "choices": [
-                            {"value": "SUDDEN_HIGH_IMPACT", "label": "Sudden sharp onset during high-intensity or explosive movement"},
-                            {"value": "BLUNT_TRAUMA_CONTUSION", "label": "Direct blunt impact or collision (contusion)"},
-                            {"value": "GRADUAL_OVERUSE", "label": "Gradual repetitive overuse or postural strain"},
-                            {"value": "NOCTURNAL_REST_ACHE", "label": "Constant dull ache, worse at night or with rest"}
-                        ]
-                    }
+                    input_config={"choices": q_choices}
                 )
             )
 
@@ -1732,6 +1682,31 @@ class AnatomicalPointAnalyzer:
                 "action_type": "PALPATION_SCORE",
                 "input_config": {"min_value": 0, "max_value": 10, "unit": "NRS (0-10)"}
             })
+
+        # Dynamically generate path questions & movement guidance via Ollama LLM (when online)
+        try:
+            from app.services.dynamic_question_engine import dynamic_question_engine
+            first_structs = points_detail[0].get("anatomical_structures", {}) if points_detail else {}
+            dyn_path = dynamic_question_engine.generate_initial_clinical_questions(
+                region_name=pattern_title_en,
+                side=affected_side,
+                anatomical_structures=first_structs,
+                points_summary=path_summary_en,
+            )
+            if dyn_path and dyn_path.get("diagnostic_questions"):
+                doc_questions = dyn_path["diagnostic_questions"]
+            if dyn_path and isinstance(dyn_path.get("movement_instruction"), dict) and dyn_path["movement_instruction"].get("instruction_en") and not movements:
+                mv = dyn_path["movement_instruction"]
+                movements.append({
+                    "test_id": f"TEST_DYN_MOVEMENT_{primary_region}",
+                    "title": mv.get("title") or "Camera-Guided Physical Movement",
+                    "instruction_en": mv.get("instruction_en"),
+                    "instruction_hi": mv.get("instruction_hi") or "कैमरे के सामने निर्देशानुसार शारीरिक गतिविधि करें।",
+                    "action_type": "VIDEO_MOVEMENT",
+                    "target_joint": mv.get("target_joint", "SPINE"),
+                })
+        except Exception as dyn_exc:
+            logger.info(f"[analyze_pain_path] Dynamic LLM enrichment skipped: {dyn_exc}")
 
         return {
             "pattern_id": pattern_id,

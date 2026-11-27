@@ -959,5 +959,5 @@ def build_structured_report(exam: Examination) -> StructuredClinicalReport:
         prescription=prescription,
         computer_vision_quality_summary=cv_quality,
         regulatory_disclaimer=exam.disclaimer,
-        clinician_attestation=None
+        clinician_attestation=getattr(exam, "practitioner_verification", None)
     )

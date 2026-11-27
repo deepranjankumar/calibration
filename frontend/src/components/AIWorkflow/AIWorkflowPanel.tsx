@@ -54,6 +54,11 @@ import {
   type DoctorExamDirective,
   DOCTOR_DIRECTIVE_CONFIGS,
 } from '../../utils/doctorExamKinematics';
+import { QualityControlPanel } from '../ClinicalWorkflow/QualityControlPanel';
+import { OperatorValidationPanel } from '../ClinicalWorkflow/OperatorValidationPanel';
+import { AssessmentDecisionPanel } from '../ClinicalWorkflow/AssessmentDecisionPanel';
+import { PractitionerVerificationPanel } from '../ClinicalWorkflow/PractitionerVerificationPanel';
+import { FollowUpPanel } from '../ClinicalWorkflow/FollowUpPanel';
 
 interface AIWorkflowPanelProps {
   examination: Examination | null;
@@ -95,6 +100,16 @@ interface AIWorkflowPanelProps {
   painPathAnalysis?: PainPathAnalysis | null;
   onClearPoint?: () => void;
   onClearPoints?: () => void;
+  onValidateMeasurement?: (decision: 'ACCEPT' | 'REJECT' | 'UNCERTAIN', reason: string) => Promise<void>;
+  onEvaluateAssessment?: (forceDecision?: 'RELIABLE' | 'CONFLICTING' | 'UNSAFE') => Promise<void>;
+  onPractitionerVerify?: (payload: {
+    clinician_name: string;
+    clinician_license: string;
+    diagnostic_impression: string;
+    recommended_plan: string;
+    approved: boolean;
+  }) => Promise<void>;
+  onScheduleFollowUp?: (days: number, notes: string) => Promise<void>;
 }
 
 export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
@@ -119,6 +134,10 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
   painPathAnalysis,
   onClearPoint,
   onClearPoints,
+  onValidateMeasurement,
+  onEvaluateAssessment,
+  onPractitionerVerify,
+  onScheduleFollowUp,
 }) => {
   // Pre-exam form state
   const [patientId, setPatientId] = useState('PT-4821');
@@ -126,6 +145,7 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
   const [patientAge, setPatientAge] = useState(48);
   const [patientGender, setPatientGender] = useState('Male');
   const [showDemographics, setShowDemographics] = useState(false);
+  const [showManualRegions, setShowManualRegions] = useState(false);
 
   // Step response state
   const [selectedChoice, setSelectedChoice] = useState<string>('');
@@ -1179,49 +1199,40 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
               </div>
             )}
 
-            {/* Currently Targeted Region & Direct Launch Button (when no arbitrary point pin or for standard regions) */}
-            {(!pointAnalysis || !selectedPoint) && (
-              <div className="bg-slate-950/90 border border-cyan-500/50 rounded-2xl p-4 shadow-lg space-y-3">
+            {/* Waiting Prompt & Optional Manual Region Override (Only shown when no 3D point is selected yet) */}
+            {(!pointAnalysis || !selectedPoint) && (!selectedPoints || selectedPoints.length === 0) && (
+              <div className="bg-slate-950/90 border border-amber-500/40 rounded-2xl p-4 shadow-lg space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-                    Targeted Anatomical Region:
+                  <span className="text-[11px] font-semibold text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
+                    <Target className="w-3.5 h-3.5 text-amber-400" />
+                    Awaiting 3D Point Selection
                   </span>
-                  <span className="text-xs font-mono font-bold text-cyan-400 bg-cyan-950 px-2 py-0.5 rounded border border-cyan-800/80">
-                    {affectedSide} SIDE
+                  <span className="text-[10px] font-mono text-slate-400 bg-slate-900 px-2 py-0.5 rounded border border-slate-800">
+                    No Point Pinned
                   </span>
                 </div>
-                
-                <div className="text-base font-extrabold text-white flex items-center gap-2">
-                  <div className="w-3 h-3 rounded-full bg-cyan-400 animate-ping" />
-                  <span>{selectedRegion ? selectedRegion.replace('_', ' ') : 'Click Any Point on 3D Mesh'}</span>
+
+                <div className="text-xs text-slate-200 leading-relaxed bg-slate-900/90 border border-slate-800 rounded-xl p-3">
+                  Click any painful spot or draw a radiation line on the <strong>3D body mesh</strong> on the right. Diagnostic questions and movement protocols will start automatically based on the selected point(s).
                 </div>
 
                 <button
                   type="button"
-                  disabled={!selectedRegion}
-                  onClick={() =>
-                    onStartExam({
-                      patient_id: patientId,
-                      patient_name: patientName,
-                      patient_age: patientAge,
-                      patient_gender: patientGender,
-                      selected_region: selectedRegion || 'RIGHT_KNEE',
-                      affected_side: affectedSide,
-                    })
-                  }
-                  className="w-full py-3 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-cyan-950 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+                  onClick={() => setShowManualRegions(!showManualRegions)}
+                  className="w-full py-2 px-3 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-slate-800 rounded-lg text-[11px] font-mono flex items-center justify-between cursor-pointer"
                 >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  Identify Anatomical Region & Start AI Protocol →
+                  <span>Manual Region Override (Optional)</span>
+                  {showManualRegions ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                 </button>
               </div>
             )}
 
-            {/* Quick 1-Click Anatomical Target Grid */}
+            {/* Quick 1-Click Anatomical Target Grid (Optional collapsed override) */}
+            {showManualRegions && (
             <div className="space-y-2">
               <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between">
-                <span>Or Choose Quick Anatomical Target:</span>
-                <span className="text-[10px] text-cyan-400 font-mono">1-Click Launch</span>
+                <span>Manual Anatomical Region Launch:</span>
+                <span className="text-[10px] text-cyan-400 font-mono">1-Click Override</span>
               </div>
 
               <div className="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
@@ -1271,6 +1282,7 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                 ))}
               </div>
             </div>
+            )}
 
             {/* Non-blocking Patient Demographics (Collapsible) */}
             <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
@@ -1367,8 +1379,8 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
             </div>
 
             {/* Examination Progress Header */}
-            <div className="bg-slate-950 rounded-xl p-3 border border-slate-800">
-              <div className="flex items-center justify-between text-xs mb-2">
+            <div className="bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-2">
+              <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-300">
                   Step {examination.current_step_index} of {examination.total_steps}
                 </span>
@@ -1376,6 +1388,16 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                   Phase: {currentStep?.phase || 'COMPLETE'}
                 </span>
               </div>
+              {examination.workflow_state?.state_display && (
+                <div className="flex items-center justify-between text-[10px] bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1">
+                  <span className="text-emerald-300 font-bold font-mono">
+                    Pipeline: {examination.workflow_state.state_display.title}
+                  </span>
+                  <span className="text-slate-400 font-mono">
+                    Loop {examination.workflow_state.loop_count}/{examination.workflow_state.max_loops}
+                  </span>
+                </div>
+              )}
               <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
                 <div
                   className="bg-gradient-to-r from-cyan-500 to-blue-500 h-full transition-all duration-500"
@@ -1553,8 +1575,62 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Open Printable Prescription Window (प्रिंट विंडो खोलें)</span>
                 </button>
+
+                {/* Practitioner Verification & Follow-Up Assessment */}
+                {onPractitionerVerify && (
+                  <PractitionerVerificationPanel
+                    defaultImpression={
+                      completedReport?.prescription?.clinical_diagnosis ||
+                      `${examination.affected_side} ${examination.selected_region.replace('_', ' ')}`
+                    }
+                    defaultPlan={
+                      completedReport?.prescription?.follow_up_advice ||
+                      'Continue prescribed medications and targeted rehabilitation exercises.'
+                    }
+                    existingVerification={examination.practitioner_verification}
+                    onVerify={onPractitionerVerify}
+                    isSubmitting={isSubmitting}
+                  />
+                )}
+
+                {onScheduleFollowUp && (
+                  <FollowUpPanel
+                    followUpPlan={examination.follow_up_plan}
+                    onSchedule={onScheduleFollowUp}
+                    isSubmitting={isSubmitting}
+                  />
+                )}
               </div>
             )}
+
+            {/* --- QUALITY CONTROL, OPERATOR VALIDATION & ASSESSMENT DECISION --- */}
+            {examination.measurements && examination.measurements.length > 0 && (
+              <div className="space-y-3">
+                <QualityControlPanel
+                  measurement={examination.measurements[examination.measurements.length - 1]}
+                  qualityScore={examination.workflow_state?.quality_scores?.slice(-1)[0]}
+                />
+                {onValidateMeasurement && (
+                  <OperatorValidationPanel
+                    measurement={examination.measurements[examination.measurements.length - 1]}
+                    existingValidation={examination.operator_validation}
+                    onValidate={onValidateMeasurement}
+                    isSubmitting={isSubmitting}
+                  />
+                )}
+              </div>
+            )}
+
+            {((examination.measurements && examination.measurements.length > 0) ||
+              examination.status === 'COMPLETED') &&
+              onEvaluateAssessment && (
+                <AssessmentDecisionPanel
+                  decision={examination.assessment_decision}
+                  onEvaluate={onEvaluateAssessment}
+                  onOpenReport={onOpenReport}
+                  isSubmitting={isSubmitting}
+                />
+              )}
 
             {/* --- 🧠 CONSULTATION CLINICAL MEMORY & PREVIOUS KNOWLEDGE PANEL --- */}
             {examination && (

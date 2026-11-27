@@ -17,7 +17,11 @@ from app.schemas.examination import (
     PatientCalibrationResponse,
     AnalyzePointRequest,
     AnalyzePainPathRequest,
-    FinalPrescription
+    FinalPrescription,
+    OperatorValidationRequest,
+    AssessmentDecisionRequest,
+    PractitionerVerificationRequest,
+    FollowUpRequest,
 )
 from app.services.engine import ExaminationWorkflowEngine
 from app.services.report_generator import build_structured_report
@@ -55,6 +59,11 @@ def _format_exam_response(exam) -> dict:
         "referral_urgency": exam.referral_urgency,
         "clinical_summary": exam.clinical_summary,
         "disclaimer": exam.disclaimer,
+        "workflow_state": getattr(exam, "workflow_state", None),
+        "operator_validation": getattr(exam, "operator_validation", None),
+        "assessment_decision": getattr(exam, "assessment_decision", None),
+        "practitioner_verification": getattr(exam, "practitioner_verification", None),
+        "follow_up_plan": getattr(exam, "follow_up_plan", None),
         "created_at": exam.created_at,
         "updated_at": exam.updated_at,
         "current_step": ExaminationStepSchema.from_orm(current_step_obj) if current_step_obj else None,
@@ -328,3 +337,137 @@ def update_examination_prescription(
     db.commit()
     db.refresh(exam)
     return payload
+
+
+# --- Clinical Workflow Pipeline Endpoints ---
+
+@router.get("/{exam_id}/workflow-state")
+def get_workflow_state(exam_id: str, db: Session = Depends(get_db)):
+    """Returns current workflow state machine status, quality scores, and decision history."""
+    from app.services.clinical_workflow_engine import ClinicalWorkflowManager
+    engine = ExaminationWorkflowEngine(db)
+    exam = engine.get_examination(exam_id)
+    if not exam:
+        raise HTTPException(status_code=404, detail="Examination not found")
+    wf = ClinicalWorkflowManager.from_dict(getattr(exam, "workflow_state", None) or {})
+    return {
+        "examination_id": exam.id,
+        "status": exam.status,
+        "workflow_state": wf.to_dict(),
+        "operator_validation": getattr(exam, "operator_validation", None),
+        "assessment_decision": getattr(exam, "assessment_decision", None),
+        "practitioner_verification": getattr(exam, "practitioner_verification", None),
+        "follow_up_plan": getattr(exam, "follow_up_plan", None),
+    }
+
+
+@router.post("/{exam_id}/validate-measurement")
+def validate_measurement_endpoint(
+    exam_id: str,
+    payload: OperatorValidationRequest,
+    db: Session = Depends(get_db)
+):
+    """
+    Operator Validation Endpoint (ACCEPT / REJECT / UNCERTAIN):
+    - ACCEPT -> Valid Evidence -> Assessment Decision
+    - REJECT -> Re-record Movement Video
+    - UNCERTAIN -> Select New Movement Protocol for re-measurement
+    """
+    engine = ExaminationWorkflowEngine(db)
+    try:
+        res = engine.validate_measurement(
+            exam_id=exam_id,
+            decision=payload.decision,
+            reason=payload.reason or "",
+            corrections=payload.corrections,
+            measurement_id=payload.measurement_id,
+        )
+        return {
+            "validation": res["validation"],
+            "action_result": res["action_result"],
+            "examination": _format_exam_response(res["examination"]),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{exam_id}/assessment-decision")
+def assessment_decision_endpoint(
+    exam_id: str,
+    payload: AssessmentDecisionRequest = Body(default=AssessmentDecisionRequest()),
+    db: Session = Depends(get_db)
+):
+    """
+    Runs AI Assessment Decision evaluation:
+    - RELIABLE -> Continue to Structured Report
+    - CONFLICTING -> Generate Adaptive Follow-Up Questions -> New Assessment
+    - UNSAFE -> Immediate Escalation
+    """
+    engine = ExaminationWorkflowEngine(db)
+    try:
+        res = engine.run_assessment_decision(
+            exam_id=exam_id,
+            force_decision=payload.force_decision,
+            notes=payload.notes,
+        )
+        return {
+            "assessment_decision": res["assessment_decision"],
+            "examination": _format_exam_response(res["examination"]),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{exam_id}/practitioner-verify")
+def practitioner_verify_endpoint(
+    exam_id: str,
+    payload: PractitionerVerificationRequest,
+    db: Session = Depends(get_db)
+):
+    """
+    Practitioner Verification Endpoint:
+    Records clinician review, updates attestation, transitions to Approved Clinical Decision,
+    and generates the Follow-Up Assessment plan.
+    """
+    engine = ExaminationWorkflowEngine(db)
+    try:
+        res = engine.verify_by_practitioner(
+            exam_id=exam_id,
+            clinician_name=payload.clinician_name,
+            clinician_license=payload.clinician_license,
+            diagnostic_impression=payload.diagnostic_impression,
+            recommended_plan=payload.recommended_plan,
+            verified_findings=payload.verified_findings,
+            modifications=payload.modifications,
+            approved=payload.approved,
+        )
+        return {
+            "practitioner_verification": res["practitioner_verification"],
+            "follow_up_plan": res["follow_up_plan"],
+            "examination": _format_exam_response(res["examination"]),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{exam_id}/follow-up")
+def follow_up_endpoint(
+    exam_id: str,
+    payload: FollowUpRequest = Body(default=FollowUpRequest()),
+    db: Session = Depends(get_db)
+):
+    """Schedules or updates the Follow-Up Assessment plan for an examination."""
+    engine = ExaminationWorkflowEngine(db)
+    try:
+        res = engine.schedule_follow_up(
+            exam_id=exam_id,
+            follow_up_days=payload.follow_up_days,
+            notes=payload.notes,
+            reassessment_items=payload.reassessment_items,
+        )
+        return {
+            "follow_up_plan": res["follow_up_plan"],
+            "examination": _format_exam_response(res["examination"]),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))

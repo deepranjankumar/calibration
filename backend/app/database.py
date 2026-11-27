@@ -38,10 +38,19 @@ def init_db():
             # Migration check for examinations
             res_exams = conn.execute(text("PRAGMA table_info(examinations);")).fetchall()
             cols_exams = [r[1] for r in res_exams]
-            if "selected_point" not in cols_exams:
-                conn.execute(text("ALTER TABLE examinations ADD COLUMN selected_point JSON;"))
-            if "point_analysis" not in cols_exams:
-                conn.execute(text("ALTER TABLE examinations ADD COLUMN point_analysis JSON;"))
+            new_exam_cols = {
+                "selected_point": "JSON",
+                "point_analysis": "JSON",
+                "custom_prescription": "JSON",
+                "workflow_state": "JSON",
+                "operator_validation": "JSON",
+                "assessment_decision": "JSON",
+                "practitioner_verification": "JSON",
+                "follow_up_plan": "JSON",
+            }
+            for col_name, col_type in new_exam_cols.items():
+                if col_name not in cols_exams:
+                    conn.execute(text(f"ALTER TABLE examinations ADD COLUMN {col_name} {col_type};"))
             conn.commit()
     except Exception as e:
         print(f"[init_db] Migration notice: {e}")

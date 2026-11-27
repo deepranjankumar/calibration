@@ -48,6 +48,7 @@ import {
   ArrowUpRight,
   Activity,
   Undo2,
+  PlayCircle,
 } from 'lucide-react';
 
 interface BodyMeshViewerProps {
@@ -141,10 +142,53 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
     return [];
   }, [measurements]);
 
-  // Auto-switch to UPLOADED_VIDEO mode when real patient video measurements are loaded
+  // Helper to map active clinical step to doctor directive
+  const getDirectiveForStep = (stepId?: string | null): DoctorExamDirective => {
+    if (!stepId) return 'STAND_NEUTRAL';
+    const stepUpper = stepId.toUpperCase();
+    if (stepUpper.includes('STRAIGHT_LEG_RAISE') || stepUpper.includes('SLR') || stepUpper.includes('LASEGUE') || stepUpper.includes('BED')) {
+      return 'BED_SLR';
+    } else if (stepUpper.includes('GAIT') || stepUpper.includes('WALK') || stepUpper.includes('FORWARD')) {
+      return 'MOVE_FORWARD';
+    } else if (stepUpper.includes('SQUAT') || (stepUpper.includes('ABDUCTION') && !stepUpper.includes('SHOULDER')) || stepUpper.includes('SPREAD')) {
+      return 'SPREAD_LEGS';
+    } else if (stepUpper.includes('CERVICAL') || stepUpper.includes('NECK') || stepUpper.includes('HEAD')) {
+      return 'NECK_ROTATION';
+    } else if (stepUpper.includes('SHOULDER') || stepUpper.includes('ARM')) {
+      return 'SHOULDER_ABDUCTION';
+    } else if (stepUpper.includes('LUMBAR') || stepUpper.includes('SPINE') || stepUpper.includes('BACK') || stepUpper.includes('BEND')) {
+      return 'LUMBAR_FLEXION';
+    } else if (stepUpper.includes('FLEXION_EXTENSION') || stepUpper.includes('AROM') || stepUpper.includes('KNEE')) {
+      return 'LEG_UP_DOWN';
+    }
+    return 'STAND_NEUTRAL';
+  };
+
+  const nextStepDirective = useMemo(() => {
+    return getDirectiveForStep(activeExamStepId);
+  }, [activeExamStepId]);
+
+  // Auto-switch to UPLOADED_VIDEO immediately when real patient video measurements arrive
+  const prevMeasurementsCountRef = useRef(measurements.length);
   useEffect(() => {
-    if (videoMeasurementFrames.length > 0) {
+    if (measurements.length > prevMeasurementsCountRef.current && videoMeasurementFrames.length > 0) {
       setDoctorExamDirective('UPLOADED_VIDEO');
+      if (onSelectDoctorDirective) {
+        onSelectDoctorDirective('UPLOADED_VIDEO');
+      }
+      setViewerMode('DIRECTIVES');
+      setIsPlayingMotion(true);
+      setCurrentFrameIdx(0);
+      setShowDirectiveBanner(true);
+    }
+    prevMeasurementsCountRef.current = measurements.length;
+  }, [measurements.length, videoMeasurementFrames.length, onSelectDoctorDirective]);
+
+  // Initial mount auto-select if video frames exist
+  useEffect(() => {
+    if (videoMeasurementFrames.length > 0 && doctorExamDirective === 'STAND_NEUTRAL') {
+      setDoctorExamDirective('UPLOADED_VIDEO');
+      setViewerMode('DIRECTIVES');
       setIsPlayingMotion(true);
       setCurrentFrameIdx(0);
     }
@@ -153,23 +197,16 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
   // Sync with active protocol step if it corresponds to a doctor physical test
   useEffect(() => {
     if (!activeExamStepId) return;
-    const stepUpper = activeExamStepId.toUpperCase();
-    if (stepUpper.includes('STRAIGHT_LEG_RAISE') || stepUpper.includes('SLR') || stepUpper.includes('LASEGUE') || stepUpper.includes('BED')) {
-      handleSelectDirective('BED_SLR');
-    } else if (stepUpper.includes('GAIT') || stepUpper.includes('WALK') || stepUpper.includes('FORWARD')) {
-      handleSelectDirective('MOVE_FORWARD');
-    } else if (stepUpper.includes('SQUAT') || (stepUpper.includes('ABDUCTION') && !stepUpper.includes('SHOULDER')) || stepUpper.includes('SPREAD')) {
-      handleSelectDirective('SPREAD_LEGS');
-    } else if (stepUpper.includes('CERVICAL') || stepUpper.includes('NECK') || stepUpper.includes('HEAD')) {
-      handleSelectDirective('NECK_ROTATION');
-    } else if (stepUpper.includes('SHOULDER') || stepUpper.includes('ARM')) {
-      handleSelectDirective('SHOULDER_ABDUCTION');
-    } else if (stepUpper.includes('LUMBAR') || stepUpper.includes('SPINE') || stepUpper.includes('BACK') || stepUpper.includes('BEND')) {
-      handleSelectDirective('LUMBAR_FLEXION');
-    } else if (stepUpper.includes('FLEXION_EXTENSION') || stepUpper.includes('AROM') || stepUpper.includes('KNEE')) {
-      handleSelectDirective('LEG_UP_DOWN');
+    const stepDirective = getDirectiveForStep(activeExamStepId);
+    if (stepDirective !== 'STAND_NEUTRAL') {
+      // ONLY auto-switch to the step directive demo if there are NO uploaded video measurements yet.
+      // If the operator has uploaded a video, we keep showing the captured patient video replication by default,
+      // and provide the dual-tab toggle so the operator can view the next question directive demo at any time!
+      if (videoMeasurementFrames.length === 0) {
+        handleSelectDirective(stepDirective);
+      }
     }
-  }, [activeExamStepId]);
+  }, [activeExamStepId, videoMeasurementFrames.length]);
 
   // Current active directive configuration
   const activeDirectiveConfig = DOCTOR_DIRECTIVE_CONFIGS[doctorExamDirective];
@@ -189,15 +226,46 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
     return videoMeasurementFrames;
   }, [doctorExamDirective, affectedSide, patientCalibration?.body_proportions, videoMeasurementFrames]);
 
-  // Continuous motion playback timer
+  // Continuous motion playback timer synchronized to recorded video timestamps (time_sec)
   useEffect(() => {
-    if (!isPlayingMotion || activeSequenceFrames.length === 0) return;
+    if (!isPlayingMotion || activeSequenceFrames.length <= 1) return;
 
-    const interval = setInterval(() => {
-      setCurrentFrameIdx((prev) => (prev + 1) % activeSequenceFrames.length);
-    }, 100);
+    let rafId = 0;
+    let lastTs = performance.now();
+    let accumSec = activeSequenceFrames[currentFrameIdx]?.time_sec ?? 0;
+    const maxTime = activeSequenceFrames[activeSequenceFrames.length - 1]?.time_sec || 0;
+    const useUniformRate = maxTime <= 0.05;
 
-    return () => clearInterval(interval);
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+
+      if (useUniformRate) {
+        accumSec += dt;
+        const fps = 24;
+        const nextIdx = Math.floor(accumSec * fps) % activeSequenceFrames.length;
+        setCurrentFrameIdx(nextIdx);
+      } else {
+        accumSec += dt;
+        if (accumSec > maxTime) {
+          accumSec = activeSequenceFrames[0]?.time_sec ?? 0;
+        }
+        // Find closest frame at or before accumSec
+        let nextIdx = 0;
+        for (let i = 0; i < activeSequenceFrames.length; i++) {
+          if (activeSequenceFrames[i].time_sec <= accumSec) {
+            nextIdx = i;
+          } else {
+            break;
+          }
+        }
+        setCurrentFrameIdx(nextIdx);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
   }, [isPlayingMotion, activeSequenceFrames]);
 
   const activeFrameData = activeSequenceFrames.length > 0 ? activeSequenceFrames[currentFrameIdx] : null;
@@ -476,8 +544,18 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
             <span className="text-xs font-bold text-white">
               {patientCalibration ? 'Patient Mesh Calibrated' : 'Canonical 3D Mesh'}
             </span>
-            <span className="text-[10px] font-mono text-cyan-400 bg-cyan-950 px-1.5 py-0.5 rounded border border-cyan-800">
-              {doctorExamDirective === 'STAND_NEUTRAL' ? 'Interactive 3D Surface' : activeDirectiveConfig.shortBadge}
+            <span
+              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                doctorExamDirective === 'UPLOADED_VIDEO'
+                  ? 'text-rose-200 bg-rose-950/90 border-rose-600 animate-pulse'
+                  : 'text-cyan-400 bg-cyan-950 border-cyan-800'
+              }`}
+            >
+              {doctorExamDirective === 'UPLOADED_VIDEO'
+                ? `🎥 REPLICATING PATIENT VIDEO (${videoMeasurementFrames.length} FRAMES)`
+                : doctorExamDirective === 'STAND_NEUTRAL'
+                ? 'Interactive 3D Surface'
+                : activeDirectiveConfig.shortBadge}
             </span>
           </div>
         )}
@@ -772,6 +850,30 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
               </p>
             </div>
 
+            {/* Quick Switch to Next Question Demo */}
+            {doctorExamDirective === 'UPLOADED_VIDEO' && nextStepDirective !== 'STAND_NEUTRAL' && (
+              <button
+                type="button"
+                onClick={() => handleSelectDirective(nextStepDirective)}
+                className="w-full py-2 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer border border-cyan-400/60"
+              >
+                <PlayCircle className="w-4 h-4 text-cyan-200" />
+                <span>🎬 Demonstrate Next Question to Patient ({DOCTOR_DIRECTIVE_CONFIGS[nextStepDirective]?.titleEn}) →</span>
+              </button>
+            )}
+
+            {/* Quick Switch back to Uploaded Video */}
+            {doctorExamDirective !== 'UPLOADED_VIDEO' && videoMeasurementFrames.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleSelectDirective('UPLOADED_VIDEO')}
+                className="w-full py-2 bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-500 hover:to-pink-500 text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer border border-rose-400/60"
+              >
+                <Video className="w-4 h-4 text-rose-200" />
+                <span>🎥 Return to Replay Captured Patient Video ({videoMeasurementFrames.length} frames) ←</span>
+              </button>
+            )}
+
             {/* Action: Apply Finding to Exam */}
             {onApplyClinicalFinding && (
               <button
@@ -788,7 +890,12 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
       )}
 
       {/* --- DOCTOR PHYSICAL EXAMINATION MODE TOOLBAR DOCK --- */}
-      <div className="absolute bottom-16 left-3 right-3 z-10 pointer-events-auto">
+      <div
+        className="absolute left-3 right-3 z-10 pointer-events-auto"
+        style={{
+          bottom: videoMeasurementFrames.length > 0 && activeSequenceFrames.length > 0 ? '7.0rem' : '4.2rem',
+        }}
+      >
         <div className="bg-slate-900/95 border border-cyan-500/60 rounded-2xl p-2 backdrop-blur-md shadow-2xl flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 pl-1.5 pr-2 border-r border-slate-800">
             <span className="text-sm">🩺</span>
@@ -961,12 +1068,87 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
         </div>
       </div>
 
-      {/* --- MOTION SCRUBBER & PLAYBACK CONTROLLER --- */}
+      {/* --- MOTION SCRUBBER & DUAL-MODE PLAYBACK CONTROLLER --- */}
       {activeSequenceFrames.length > 0 && (
         <div
-          className="absolute z-20 pointer-events-auto"
+          className="absolute z-20 pointer-events-auto flex flex-col gap-1.5"
           style={{ bottom: '0.6rem', left: '1rem', right: '1rem' }}
         >
+          {/* Prominent Dual Switcher: 1. Replay Captured Video vs 2. Next Question Directive Demo */}
+          {videoMeasurementFrames.length > 0 && (
+            <div className="flex items-center justify-between gap-1.5 bg-slate-950/95 border-2 border-cyan-500/80 p-1.5 rounded-2xl shadow-2xl backdrop-blur-md">
+              <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                {/* Button 1: Replay Captured Video */}
+                <button
+                  type="button"
+                  onClick={() => handleSelectDirective('UPLOADED_VIDEO')}
+                  className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-black transition-all cursor-pointer shadow-md min-w-0 ${
+                    doctorExamDirective === 'UPLOADED_VIDEO'
+                      ? 'bg-gradient-to-r from-rose-600 via-pink-600 to-rose-700 text-white ring-2 ring-rose-400 shadow-rose-900/60'
+                      : 'bg-slate-900/90 text-rose-300 hover:text-white hover:bg-slate-800 border border-rose-500/40'
+                  }`}
+                  title="Display 3D Mesh replicating the patient's uploaded video movement"
+                >
+                  <Video className="w-4 h-4 text-rose-200 flex-shrink-0" />
+                  <span className="truncate">
+                    🎥 1. Replay Captured Video ({videoMeasurementFrames.length} frames)
+                  </span>
+                  {doctorExamDirective === 'UPLOADED_VIDEO' && (
+                    <span className="text-[10px] bg-rose-950 text-rose-200 px-1.5 py-0.5 rounded font-mono uppercase border border-rose-700 flex-shrink-0 animate-pulse">
+                      Active
+                    </span>
+                  )}
+                </button>
+
+                {/* Button 2: Next Question Directive Demo */}
+                {nextStepDirective !== 'STAND_NEUTRAL' && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectDirective(nextStepDirective)}
+                    className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-black transition-all cursor-pointer shadow-md min-w-0 ${
+                      doctorExamDirective === nextStepDirective
+                        ? 'bg-gradient-to-r from-cyan-600 via-blue-600 to-indigo-600 text-white ring-2 ring-cyan-400 shadow-cyan-900/60'
+                        : 'bg-slate-900/90 text-cyan-300 hover:text-white hover:bg-slate-800 border border-cyan-500/40'
+                    }`}
+                    title={`Display 3D Mesh demonstration for next question: ${DOCTOR_DIRECTIVE_CONFIGS[nextStepDirective]?.titleEn}`}
+                  >
+                    <PlayCircle className="w-4 h-4 text-cyan-200 flex-shrink-0" />
+                    <span className="truncate">
+                      🎬 2. Next Question Demo ({DOCTOR_DIRECTIVE_CONFIGS[nextStepDirective]?.shortBadge || 'Next Step'})
+                    </span>
+                    {doctorExamDirective === nextStepDirective && (
+                      <span className="text-[10px] bg-cyan-950 text-cyan-200 px-1.5 py-0.5 rounded font-mono uppercase border border-cyan-700 flex-shrink-0 animate-pulse">
+                        Active
+                      </span>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {/* Quick 1-Click Toggle between Patient Video and Next Directive */}
+              {nextStepDirective !== 'STAND_NEUTRAL' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (doctorExamDirective === 'UPLOADED_VIDEO') {
+                      handleSelectDirective(nextStepDirective);
+                    } else {
+                      handleSelectDirective('UPLOADED_VIDEO');
+                    }
+                  }}
+                  className="px-2.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-bold rounded-xl border border-slate-600 transition-colors cursor-pointer flex items-center gap-1.5 flex-shrink-0"
+                  title="Switch between Captured Video Replay and Next Question Directive Demo"
+                >
+                  <Repeat className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="hidden sm:inline">
+                    {doctorExamDirective === 'UPLOADED_VIDEO' ? 'Switch to Demo →' : '← Back to Video'}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Scrubber Bar */}
           <div className="bg-slate-900/95 border border-cyan-500/60 rounded-xl p-2 backdrop-blur-md shadow-2xl flex items-center gap-3">
             <button
               type="button"
@@ -990,20 +1172,22 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
               <div className="flex items-center justify-between text-[10px]">
                 <span className="text-slate-300 font-bold flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  {doctorExamDirective !== 'STAND_NEUTRAL'
-                    ? activeDirectiveConfig.titleEn
+                  {doctorExamDirective === 'UPLOADED_VIDEO'
+                    ? `🎥 Replicating Captured Patient Video (${videoMeasurementFrames.length} frames)`
+                    : doctorExamDirective !== 'STAND_NEUTRAL'
+                    ? `🎬 Demo: ${activeDirectiveConfig.titleEn}`
                     : 'Recorded Video Kinematic Replay'}
                 </span>
                 <span className="text-cyan-300 font-mono font-bold">
                   {doctorExamDirective === 'BED_SLR' ? 'SLR Angle' : 'Angle'}:{' '}
-                  {activeFrameData?.flexion_angle_deg?.toFixed(1)}° • Time:{' '}
-                  {activeFrameData?.time_sec?.toFixed(1)}s
+                  {activeFrameData?.flexion_angle_deg?.toFixed(1) ?? '0.0'}° • Time:{' '}
+                  {activeFrameData?.time_sec?.toFixed(1) ?? '0.0'}s
                 </span>
               </div>
               <input
                 type="range"
                 min={0}
-                max={activeSequenceFrames.length - 1}
+                max={Math.max(0, activeSequenceFrames.length - 1)}
                 value={currentFrameIdx}
                 onChange={(e) => {
                   setIsPlayingMotion(false);

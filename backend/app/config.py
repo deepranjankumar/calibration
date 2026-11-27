@@ -36,8 +36,12 @@ class Settings:
     MODELS_DIR: Path = BASE_DIR / "models"
     SAMPLE_DATA_DIR: Path = BASE_DIR / "sample_data"
     
-    # MediaPipe pose model path
-    POSE_MODEL_PATH: Path = BASE_DIR / "models" / "pose_landmarker_full.task"
+    # MediaPipe pose model path (prefer Heavy model for hospital-grade robustness, fallback to Full)
+    POSE_MODEL_PATH: Path = (
+        BASE_DIR / "models" / "pose_landmarker_heavy.task"
+        if (BASE_DIR / "models" / "pose_landmarker_heavy.task").exists()
+        else BASE_DIR / "models" / "pose_landmarker_full.task"
+    )
     
     # CORS
     CORS_ORIGINS: list[str] = field(default_factory=lambda: [
@@ -55,7 +59,7 @@ class Settings:
     # Ollama Cloud LLM Configuration
     OLLAMA_CLOUD_API: str = os.getenv("OLLAMA_CLOUD_API", "")
     OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-    OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "qwen2.5:0.5b")
+    OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "gemma3:1b")
 
     # AI Model Key
     AI_API_KEY: str = os.getenv("AI_API_KEY", "972008f37d754beb89ed92cd1d675a7a.dQAJ0eTAUvnOl44xX2diGvl1")

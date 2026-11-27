@@ -1,8 +1,9 @@
 import React, { useMemo } from 'react';
-import { Html } from '@react-three/drei';
+import { Html, Line } from '@react-three/drei';
 import * as THREE from 'three';
 import type { TimeSeriesSample, BodyProportions } from '../../types/examination';
 import type { DoctorExamDirective } from '../../utils/doctorExamKinematics';
+import { ArticulatedBodyMesh } from './ArticulatedBodyMesh';
 
 interface KinematicMotionSkeletonProps {
   activeFrameData?: TimeSeriesSample | null;
@@ -171,23 +172,38 @@ export const KinematicMotionSkeleton: React.FC<KinematicMotionSkeletonProps> = (
   }
 
   const vertexPos = activeJointTriplet ? lmMap.get(activeJointTriplet[1]) : null;
+  const parentPos = activeJointTriplet ? lmMap.get(activeJointTriplet[0]) : null;
+  const childPos = activeJointTriplet ? lmMap.get(activeJointTriplet[2]) : null;
+
+  // Build 3D angle arc curve between Parent->Vertex and Vertex->Child vectors
+  const angleArcPoints = useMemo(() => {
+    if (!parentPos || !vertexPos || !childPos) return null;
+    const v = new THREE.Vector3(...vertexPos);
+    const dirA = new THREE.Vector3(...parentPos).sub(v);
+    const dirB = new THREE.Vector3(...childPos).sub(v);
+    if (dirA.lengthSq() < 1e-5 || dirB.lengthSq() < 1e-5) return null;
+    dirA.normalize();
+    dirB.normalize();
+    const radius = 0.16;
+    const pts: [number, number, number][] = [];
+    const steps = 16;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const dir = dirA.clone().lerp(dirB, t).normalize().multiplyScalar(radius).add(v);
+      pts.push([dir.x, dir.y, dir.z]);
+    }
+    return pts;
+  }, [parentPos, vertexPos, childPos]);
 
   // Key landmarks
-  const nose = lmMap.get(0);
   const p11 = lmMap.get(11); // Left Shoulder
   const p12 = lmMap.get(12); // Right Shoulder
-  const p13 = lmMap.get(13); // Left Elbow
-  const p14 = lmMap.get(14); // Right Elbow
-  const p15 = lmMap.get(15); // Left Wrist
-  const p16 = lmMap.get(16); // Right Wrist
   const p23 = lmMap.get(23); // Left Hip
   const p24 = lmMap.get(24); // Right Hip
   const p25 = lmMap.get(25); // Left Knee
   const p26 = lmMap.get(26); // Right Knee
   const p27 = lmMap.get(27); // Left Ankle
   const p28 = lmMap.get(28); // Right Ankle
-  const p31 = lmMap.get(31); // Left Foot
-  const p32 = lmMap.get(32); // Right Foot
 
   // Midpoints for Torso, Neck, and Pelvis
   const midShoulder: [number, number, number] | null =
@@ -209,7 +225,6 @@ export const KinematicMotionSkeleton: React.FC<KinematicMotionSkeletonProps> = (
   const limbScale = bodyProportions ? bodyProportions.estimated_height_cm / 175.0 : 1.0;
   const thighRadius = 0.068 * limbScale;
   const shinRadius = 0.048 * limbScale;
-  const armRadius = 0.042 * limbScale;
   const torsoRadius = 0.155 * limbScale;
 
   const isBedExam = doctorExamDirective === 'BED_SLR';
@@ -227,173 +242,41 @@ export const KinematicMotionSkeleton: React.FC<KinematicMotionSkeletonProps> = (
   return (
     <group name="patient-dense-articulated-body-mesh">
       {/* ========================================================= */}
-      {/* 1. ARTICULATED VOLUMETRIC TORSO & HEAD                    */}
+      {/* 0. RIGGED 3D ANATOMICAL HUMAN BODY MESH (REAL SKINNED GLB)*/}
+      {/*    Falls back cleanly to volumetric segments while loading */}
       {/* ========================================================= */}
-      {/* Upper Thoracic & Ribcage Segment */}
-      {midShoulder && lumbarMid && (
-        <VolumetricSegment
-          start={midShoulder}
-          end={lumbarMid}
-          radiusTop={torsoRadius * 1.15}
-          radiusBottom={torsoRadius * 0.95}
-          isHighlighted={isBedExam || reg.includes('SPINE') || reg.includes('CHEST')}
-          highlightColor={isBedExam ? '#06b6d4' : '#fbbf24'}
-        />
-      )}
+      {lms && lms.length >= 33 ? (
+        <React.Suspense
+          fallback={
+            <group name="volumetric-fallback">
+              {midShoulder && lumbarMid && (
+                <VolumetricSegment start={midShoulder} end={lumbarMid} radiusTop={torsoRadius * 1.15} radiusBottom={torsoRadius * 0.95} />
+              )}
+              {lumbarMid && midHip && (
+                <VolumetricSegment start={lumbarMid} end={midHip} radiusTop={torsoRadius * 0.95} radiusBottom={torsoRadius * 1.05} />
+              )}
+              {p23 && p25 && <VolumetricSegment start={p23} end={p25} radiusTop={thighRadius} radiusBottom={thighRadius * 0.78} />}
+              {p25 && p27 && <VolumetricSegment start={p25} end={p27} radiusTop={shinRadius} radiusBottom={shinRadius * 0.72} />}
+              {p24 && p26 && <VolumetricSegment start={p24} end={p26} radiusTop={thighRadius} radiusBottom={thighRadius * 0.78} />}
+              {p26 && p28 && <VolumetricSegment start={p26} end={p28} radiusTop={shinRadius} radiusBottom={shinRadius * 0.72} />}
+            </group>
+          }
+        >
+          <ArticulatedBodyMesh
+            landmarks={lms}
+            bodyProportions={bodyProportions}
+            highlightColor={highlightColor}
+            isHighlighted={isSciaticaHighlighted || isBedExam}
+          />
+        </React.Suspense>
+      ) : null}
 
-      {/* Lumbar Spine & Abdomen Segment */}
-      {lumbarMid && midHip && (
-        <VolumetricSegment
-          start={lumbarMid}
-          end={midHip}
-          radiusTop={torsoRadius * 0.95}
-          radiusBottom={torsoRadius * 1.05}
-          isHighlighted={isBedExam || reg.includes('LUMBAR') || reg.includes('SPINE')}
-          highlightColor={isSciaticaHighlighted ? '#ef4444' : '#f59e0b'}
-        />
-      )}
-
-      {/* Anatomical Pelvic Girdle Link (Hip-to-Hip Bar) */}
-      {p23 && p24 && (
-        <VolumetricSegment
-          start={p23}
-          end={p24}
-          radiusTop={0.065 * limbScale}
-          radiusBottom={0.065 * limbScale}
-          isHighlighted={isBedExam}
-          highlightColor="#0284c7"
-        />
-      )}
-
-      {/* Shoulder Girdle Link (Shoulder-to-Shoulder Bar) */}
-      {p11 && p12 && (
-        <VolumetricSegment
-          start={p11}
-          end={p12}
-          radiusTop={0.055 * limbScale}
-          radiusBottom={0.055 * limbScale}
-        />
-      )}
-
-      {/* Cervical Spine / Neck */}
-      {nose && midShoulder && (
-        <VolumetricSegment
-          start={midShoulder}
-          end={nose}
-          radiusTop={0.062 * limbScale}
-          radiusBottom={0.068 * limbScale}
-          isHighlighted={doctorExamDirective === 'NECK_ROTATION' || reg.includes('CERVICAL') || reg.includes('NECK')}
-          highlightColor={doctorExamDirective === 'NECK_ROTATION' ? '#14b8a6' : '#f59e0b'}
-        />
-      )}
-
-      {/* Contoured Cranial Head Sphere with Dynamic Facial Yaw Pointer */}
-      {nose && (
-        <group position={[nose[0], nose[1] + (isBedExam ? 0.02 : 0.08), nose[2]]}>
-          {/* Dark anatomical silhouette core */}
-          <mesh raycast={() => null}>
-            <sphereGeometry args={[0.098 * limbScale, 20, 20]} />
-            <meshStandardMaterial
-              color="#021422"
-              roughness={0.4}
-              metalness={0.15}
-              transparent
-              opacity={0.7}
-              depthWrite={false}
-            />
-          </mesh>
-          {/* Radiant cyan/teal anatomical wireframe grid */}
-          <mesh raycast={() => null}>
-            <sphereGeometry args={[0.102 * limbScale, 16, 12]} />
-            <meshStandardMaterial
-              color={doctorExamDirective === 'NECK_ROTATION' ? '#2dd4bf' : '#00e5ff'}
-              emissive={doctorExamDirective === 'NECK_ROTATION' ? '#0d9488' : '#00b4d8'}
-              emissiveIntensity={0.55}
-              wireframe
-              transparent
-              opacity={0.85}
-            />
-          </mesh>
-          {/* Facial Orientation Indicator: Nose/Chin Forward Marker */}
-          <mesh position={[0, -0.015 * limbScale, 0.095 * limbScale]} rotation={[Math.PI / 2, 0, 0]} raycast={() => null}>
-            <coneGeometry args={[0.022 * limbScale, 0.05 * limbScale, 8]} />
-            <meshStandardMaterial
-              color={doctorExamDirective === 'NECK_ROTATION' ? '#fde047' : '#38bdf8'}
-              emissive={doctorExamDirective === 'NECK_ROTATION' ? '#eab308' : '#0284c7'}
-              emissiveIntensity={1.3}
-            />
-          </mesh>
-        </group>
-      )}
-
-      {/* ========================================================= */}
-      {/* 2. ARTICULATED LOWER LIMBS (THIGHS, KNEES, SHINS, FEET)   */}
-      {/* ========================================================= */}
-      {/* Left Thigh (Hip -> Knee) */}
-      {p23 && p25 && (
-        <VolumetricSegment
-          start={p23}
-          end={p25}
-          radiusTop={thighRadius}
-          radiusBottom={thighRadius * 0.78}
-          isHighlighted={(!isRight && isBedExam) || (activeJointTriplet !== null && activeJointTriplet[1] === 25)}
-          highlightColor={!isRight && isSciaticaHighlighted ? '#ef4444' : highlightColor}
-        />
-      )}
-
-      {/* Left Shin / Calf (Knee -> Ankle) */}
-      {p25 && p27 && (
-        <VolumetricSegment
-          start={p25}
-          end={p27}
-          radiusTop={shinRadius}
-          radiusBottom={shinRadius * 0.72}
-          isHighlighted={(!isRight && isBedExam) || (activeJointTriplet !== null && activeJointTriplet[1] === 25)}
-          highlightColor={!isRight && isSciaticaHighlighted ? '#ef4444' : highlightColor}
-        />
-      )}
-
-      {/* Left Foot (Ankle -> Toe) */}
-      {p27 && p31 && (
-        <VolumetricSegment
-          start={p27}
-          end={p31}
-          radiusTop={0.038 * limbScale}
-          radiusBottom={0.028 * limbScale}
-        />
-      )}
-
-      {/* Right Thigh (Hip -> Knee) */}
-      {p24 && p26 && (
-        <VolumetricSegment
-          start={p24}
-          end={p26}
-          radiusTop={thighRadius}
-          radiusBottom={thighRadius * 0.78}
-          isHighlighted={(isRight && isBedExam) || (activeJointTriplet !== null && activeJointTriplet[1] === 26)}
-          highlightColor={isRight && isSciaticaHighlighted ? '#ef4444' : highlightColor}
-        />
-      )}
-
-      {/* Right Shin / Calf (Knee -> Ankle) */}
-      {p26 && p28 && (
-        <VolumetricSegment
-          start={p26}
-          end={p28}
-          radiusTop={shinRadius}
-          radiusBottom={shinRadius * 0.72}
-          isHighlighted={(isRight && isBedExam) || (activeJointTriplet !== null && activeJointTriplet[1] === 26)}
-          highlightColor={isRight && isSciaticaHighlighted ? '#ef4444' : highlightColor}
-        />
-      )}
-
-      {/* Right Foot (Ankle -> Toe) */}
-      {p28 && p32 && (
-        <VolumetricSegment
-          start={p28}
-          end={p32}
-          radiusTop={0.038 * limbScale}
-          radiusBottom={0.028 * limbScale}
+      {/* Visual 3D Joint Angle Arc Wedge */}
+      {angleArcPoints && (
+        <Line
+          points={angleArcPoints}
+          color={isSciaticaHighlighted ? '#ef4444' : '#fbbf24'}
+          lineWidth={3}
         />
       )}
 
@@ -409,46 +292,6 @@ export const KinematicMotionSkeleton: React.FC<KinematicMotionSkeletonProps> = (
           {/* Tibial / Peroneal Nerve down Calf to Ankle */}
           <RadiationTube start={affKnee} end={affAnkle} color="#ef4444" />
         </group>
-      )}
-
-      {/* ========================================================= */}
-      {/* 4. ARTICULATED UPPER LIMBS (SHOULDERS, ARMS, HANDS)       */}
-      {/* ========================================================= */}
-      {/* Left Upper Arm */}
-      {p11 && p13 && (
-        <VolumetricSegment
-          start={p11}
-          end={p13}
-          radiusTop={armRadius}
-          radiusBottom={armRadius * 0.85}
-        />
-      )}
-      {/* Left Forearm */}
-      {p13 && p15 && (
-        <VolumetricSegment
-          start={p13}
-          end={p15}
-          radiusTop={armRadius * 0.85}
-          radiusBottom={armRadius * 0.70}
-        />
-      )}
-      {/* Right Upper Arm */}
-      {p12 && p14 && (
-        <VolumetricSegment
-          start={p12}
-          end={p14}
-          radiusTop={armRadius}
-          radiusBottom={armRadius * 0.85}
-        />
-      )}
-      {/* Right Forearm */}
-      {p14 && p16 && (
-        <VolumetricSegment
-          start={p14}
-          end={p16}
-          radiusTop={armRadius * 0.85}
-          radiusBottom={armRadius * 0.70}
-        />
       )}
 
       {/* ========================================================= */}

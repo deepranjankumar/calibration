@@ -214,3 +214,87 @@ export async function updatePrescription(
   }
   return response.json();
 }
+
+export async function getWorkflowState(examId: string): Promise<any> {
+  const response = await fetch(`${API_BASE}/examinations/${examId}/workflow-state`);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch workflow state: ${response.statusText}`);
+  }
+  return response.json();
+}
+
+export async function validateMeasurement(
+  examId: string,
+  payload: {
+    decision: 'ACCEPT' | 'REJECT' | 'UNCERTAIN';
+    reason?: string;
+    measurement_id?: string;
+  }
+): Promise<{ validation: any; action_result: any; examination: Examination }> {
+  const response = await fetch(`${API_BASE}/examinations/${examId}/validate-measurement`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({ detail: 'Validation failed' }));
+    throw new Error(parseApiError(err, 'Operator validation failed'));
+  }
+  return response.json();
+}
+
+export async function evaluateAssessmentDecision(
+  examId: string,
+  payload?: { force_decision?: 'RELIABLE' | 'CONFLICTING' | 'UNSAFE'; notes?: string }
+): Promise<{ assessment_decision: any; examination: Examination }> {
+  const response = await fetch(`${API_BASE}/examinations/${examId}/assessment-decision`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({ detail: 'Assessment decision failed' }));
+    throw new Error(parseApiError(err, 'Assessment decision failed'));
+  }
+  return response.json();
+}
+
+export async function verifyByPractitioner(
+  examId: string,
+  payload: {
+    clinician_name: string;
+    clinician_license: string;
+    diagnostic_impression: string;
+    recommended_plan: string;
+    verified_findings?: string[];
+    modifications?: string;
+    approved?: boolean;
+  }
+): Promise<{ practitioner_verification: any; follow_up_plan: any; examination: Examination }> {
+  const response = await fetch(`${API_BASE}/examinations/${examId}/practitioner-verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({ detail: 'Practitioner verification failed' }));
+    throw new Error(parseApiError(err, 'Practitioner verification failed'));
+  }
+  return response.json();
+}
+
+export async function scheduleFollowUp(
+  examId: string,
+  payload: { follow_up_days?: number; notes?: string; reassessment_items?: string[] }
+): Promise<{ follow_up_plan: any; examination: Examination }> {
+  const response = await fetch(`${API_BASE}/examinations/${examId}/follow-up`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({ detail: 'Failed to schedule follow-up' }));
+    throw new Error(parseApiError(err, 'Failed to schedule follow-up'));
+  }
+  return response.json();
+}

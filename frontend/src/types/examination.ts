@@ -233,6 +233,103 @@ export interface ClinicalFinding {
   created_at: string;
 }
 
+export interface WorkflowQualityScore {
+  quality_score: number;
+  quality_label: 'HIGH' | 'ACCEPTABLE' | 'POOR_OCCLUDED' | 'UNRELIABLE';
+  recommendation: string;
+  tracking_confidence: number;
+  frame_coverage: number;
+  occlusion_detected: boolean;
+  quality_warnings: string[];
+  passes_threshold: boolean;
+}
+
+export interface WorkflowStateData {
+  current_state: string;
+  state_display?: {
+    state: string;
+    title: string;
+    description: string;
+    icon: string;
+    phase_number: number;
+    loop_count: number;
+    evidence_count: number;
+  };
+  loop_count: number;
+  max_loops: number;
+  evidence_count: number;
+  validation_results?: Array<{
+    decision: string;
+    reason?: string;
+    timestamp: string;
+  }>;
+  quality_scores?: WorkflowQualityScore[];
+  state_history?: Array<{
+    from_state: string;
+    to_state: string;
+    reason?: string;
+    timestamp: string;
+  }>;
+}
+
+export interface OperatorValidationData {
+  decision: 'ACCEPT' | 'REJECT' | 'UNCERTAIN';
+  reason?: string;
+  action?: string;
+  measurement_id?: string;
+  timestamp: string;
+}
+
+export interface AssessmentDecisionData {
+  decision: 'RELIABLE' | 'CONFLICTING' | 'UNSAFE';
+  confidence: number;
+  reason: string;
+  action: 'CONTINUE' | 'MORE_QUESTIONS' | 'ESCALATE';
+  next_state: string;
+  conflicts?: string[];
+  unsafe_flags?: string[];
+  recommendation?: string;
+  detailed_conflicts?: Array<{
+    type: string;
+    severity: string;
+    description: string;
+    resolution: string;
+  }>;
+  safety_assessment?: {
+    is_safe: boolean;
+    unsafe_conditions: Array<{ condition: string; description: string; urgency: string }>;
+    urgency_level?: string | null;
+    recommendation: string;
+  };
+}
+
+export interface PractitionerVerificationData {
+  verification_status: string;
+  clinician_name: string;
+  clinician_license: string;
+  diagnostic_impression: string;
+  recommended_plan: string;
+  verified_findings?: string[];
+  modifications?: string;
+  approved?: boolean;
+  verified_at: string;
+  signed_at?: string;
+  legal_attestation?: string;
+}
+
+export interface FollowUpPlanData {
+  follow_up_type: string;
+  follow_up_date: string;
+  follow_up_days: number;
+  instructions: string;
+  instructions_hi?: string;
+  reassessment_items: string[];
+  diagnosis_to_track: string;
+  region_to_monitor: string;
+  clinician_notes?: string;
+  created_at: string;
+}
+
 export interface Examination {
   id: string;
   patient_id: string;
@@ -253,6 +350,11 @@ export interface Examination {
   referral_urgency?: string | null;
   clinical_summary?: string | null;
   disclaimer: string;
+  workflow_state?: WorkflowStateData | null;
+  operator_validation?: OperatorValidationData | null;
+  assessment_decision?: AssessmentDecisionData | null;
+  practitioner_verification?: PractitionerVerificationData | null;
+  follow_up_plan?: FollowUpPlanData | null;
   created_at: string;
   updated_at: string;
   current_step?: ExaminationStep | null;

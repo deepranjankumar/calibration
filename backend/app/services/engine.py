@@ -16,8 +16,16 @@ from app.models.examination import (
     BiomechanicalMeasurement,
     ClinicalFinding,
 )
+from app.protocols.base import ProtocolStepDef
 from app.protocols.multi_region_protocols import get_protocol_for_region
 from app.services.point_intelligence import point_analyzer
+from app.services.clinical_workflow_engine import (
+    ClinicalWorkflowManager,
+    WorkflowState,
+    OperatorValidationResult,
+    AssessmentDecisionResult,
+)
+from app.services.assessment_engine import assessment_engine
 from app.vision.pose_tracker import pose_analyzer
 from app.config import settings
 
@@ -84,6 +92,11 @@ class ExaminationWorkflowEngine:
             actual_region = selected_region
             actual_side = affected_side
 
+        # Initialize clinical workflow state machine
+        wf = ClinicalWorkflowManager()
+        wf.transition_to(WorkflowState.INITIAL_INFO, "3D pain mapping & demographics initialized")
+        wf.transition_to(WorkflowState.ADAPTIVE_QUESTIONS, f"Protocol seeded for {actual_region}")
+
         exam = Examination(
             patient_id=patient_id,
             patient_name=patient_name,
@@ -100,7 +113,8 @@ class ExaminationWorkflowEngine:
             current_step_id=protocol_steps[0].step_id,
             current_step_index=1,
             total_steps=len(protocol_steps),
-            urgent_referral=False
+            urgent_referral=False,
+            workflow_state=wf.to_dict()
         )
         self.db.add(exam)
         self.db.flush()
@@ -315,6 +329,7 @@ class ExaminationWorkflowEngine:
                 quality_warnings=cv_results["quality_warnings"]
             )
             self.db.add(measurement)
+            self.db.flush()
 
             # Formulate CV Clinical Findings
             # Calculated Measurement finding
@@ -350,6 +365,83 @@ class ExaminationWorkflowEngine:
             )
             self.db.add(obs_finding)
 
+            # Automatically insert a video-driven Follow-Up Question when real video was captured
+            # or when the examination was initiated from a 3D pain point / radiation line
+            followup_step_id = f"VIDEO_FOLLOWUP_{step_def.step_id}"
+            already_has_followup = any(s.step_id == followup_step_id for s in exam.steps)
+            should_insert_followup = (
+                (uploaded_video_path is not None or exam.selected_point is not None or exam.point_analysis is not None)
+                and not already_has_followup
+                and "REMEASURE" not in step_def.step_id
+            )
+            if should_insert_followup:
+                rom_val = cv_results.get("range_of_motion_deg", 0.0)
+                max_val = cv_results.get("maximum_flexion_deg", 0.0)
+                min_val = cv_results.get("terminal_extension_deg", 0.0)
+                frames_cnt = cv_results.get("frames_tracked", 0)
+                insert_idx = current_step_record.step_index + 1
+
+                # Try live LLM dynamic post-video follow-up first, fall back to ROM-contextual question
+                from app.services.dynamic_question_engine import dynamic_question_engine
+                qa_hist = self._build_qa_history(exam)
+                _, meas_dicts = self._serialize_evidence(exam)
+                p_structs = (exam.point_analysis or {}).get("anatomical_structures") if isinstance(exam.point_analysis, dict) else None
+                dyn_video_q = dynamic_question_engine.generate_next_followup_step(
+                    region_name=exam.selected_region,
+                    side=exam.affected_side,
+                    patient_age=exam.patient_age,
+                    patient_gender=exam.patient_gender,
+                    qa_history=qa_hist,
+                    measurements=meas_dicts,
+                    anatomical_structures=p_structs,
+                )
+
+                if dyn_video_q and dyn_video_q.get("needs_more_question") and dyn_video_q.get("question_en"):
+                    q_title = f"Dynamic Follow-Up (ROM: {rom_val:.1f}°): {dyn_video_q['title']}"
+                    q_instr = dyn_video_q["operator_instruction"]
+                    q_en = dyn_video_q["question_en"]
+                    q_hi = dyn_video_q.get("question_hi") or (
+                        f"पूरे वीडियो की जांच में आपका घुमाव {rom_val:.1f}° मापा गया। इस गति के दौरान क्या आपको दर्द या जकड़न महसूस हुई?"
+                    )
+                    q_choices = dyn_video_q.get("choices") or [
+                        {"value": "PAIN_AT_PEAK_ANGLE", "label": f"Sharp pain near peak angle ({max_val:.0f}°)"},
+                        {"value": "STIFFNESS_RESTRICTED_RANGE", "label": "Stiffness / tightness limiting movement"},
+                        {"value": "PAIN_FREE_COMPLETED", "label": "Completed comfortably without sharp pain"},
+                    ]
+                else:
+                    q_title = f"Follow-Up After Video Analysis (ROM: {rom_val:.1f}°)"
+                    q_instr = (
+                        f"Whole video analyzed ({frames_cnt} frames): Measured ROM {rom_val:.1f}° "
+                        f"(Max {max_val:.1f}°, Min {min_val:.1f}°). Ask patient about sensations felt during this recorded movement."
+                    )
+                    q_en = (
+                        f"We analyzed your recorded movement (measured Range of Motion: {rom_val:.1f}°, Max angle: {max_val:.1f}°). "
+                        f"During that movement, did you feel sharp pain, catching, stiffness, or radiating tingling/numbness?"
+                    )
+                    q_hi = (
+                        f"पूरे वीडियो की जांच में आपका घुमाव {rom_val:.1f}° (अधिकतम {max_val:.1f}°) मापा गया। "
+                        f"इस गति के दौरान क्या आपको किसी खास मोड़ पर तेज दर्द, अटकन, जकड़न या झुनझुनी महसूस हुई?"
+                    )
+                    q_choices = [
+                        {"value": "PAIN_AT_PEAK_ANGLE", "label": f"Yes: Sharp pain near peak angle ({max_val:.0f}°) (हाँ, अधिकतम मोड़ पर तेज दर्द हुआ)"},
+                        {"value": "RADIATING_TINGLING_MOTION", "label": "Yes: Radiating tingling / electric shock down limb (हाँ, झुनझुनी या करंट जैसा दर्द दौड़ा)"},
+                        {"value": "STIFFNESS_RESTRICTED_RANGE", "label": "Stiffness / tightness limiting movement (जकड़न के कारण पूरा नहीं मुड़ पाया)"},
+                        {"value": "PAIN_FREE_COMPLETED", "label": "Completed comfortably without sharp pain (बिना तेज दर्द के आसानी से पूरा किया)"},
+                    ]
+
+                self._insert_dynamic_step(
+                    exam=exam,
+                    insert_idx=insert_idx,
+                    step_id=followup_step_id,
+                    phase="LOCALIZATION",
+                    title=q_title,
+                    operator_instruction=q_instr,
+                    patient_question=q_en,
+                    patient_question_hi=q_hi,
+                    action_type="QUESTION_CHOICE",
+                    input_config={"choices": q_choices},
+                )
+
         # 5. PALPATION TENDERNESS SCORE
         if step_def.step_id == "PALPATION_TENDERNESS" and response_numeric is not None:
             score = float(response_numeric)
@@ -369,31 +461,615 @@ class ExaminationWorkflowEngine:
         current_step_record.status = "COMPLETED"
         current_step_record.completed_at = datetime.utcnow()
 
-        # Advance state machine to next step
-        next_step_index = current_step_record.step_index + 1
-        if next_step_index <= len(active_protocol):
-            next_step_def = active_protocol[next_step_index - 1]
-            exam.current_step_id = next_step_def.step_id
-            exam.current_step_index = next_step_index
-            
-            next_step_record = (
-                self.db.query(ExaminationStepRecord)
-                .filter(
-                    ExaminationStepRecord.examination_id == exam.id,
-                    ExaminationStepRecord.step_index == next_step_index
-                )
-                .first()
+        # Dynamic turn-by-turn adaptive follow-up question after patient answers a question
+        # (for 3D point/path examinations, bounded to max 1 extra LLM follow-up per localization phase)
+        dyn_count = sum(1 for s in exam.steps if s.step_id.startswith("DYNAMIC_FOLLOWUP_"))
+        is_point_exam = exam.selected_point is not None or exam.point_analysis is not None
+        if (
+            is_point_exam
+            and step_def.action_type in ("QUESTION_CHOICE", "QUESTION_BOOLEAN")
+            and step_def.phase == "LOCALIZATION"
+            and not step_def.step_id.startswith(("DYNAMIC_FOLLOWUP_", "VIDEO_FOLLOWUP_"))
+            and dyn_count < 1
+        ):
+            from app.services.dynamic_question_engine import dynamic_question_engine
+            qa_hist = self._build_qa_history(exam)
+            _, meas_dicts = self._serialize_evidence(exam)
+            p_structs = (exam.point_analysis or {}).get("anatomical_structures") if isinstance(exam.point_analysis, dict) else None
+            dyn_next = dynamic_question_engine.generate_next_followup_step(
+                region_name=exam.selected_region,
+                side=exam.affected_side,
+                patient_age=exam.patient_age,
+                patient_gender=exam.patient_gender,
+                qa_history=qa_hist,
+                measurements=meas_dicts,
+                anatomical_structures=p_structs,
             )
-            if next_step_record:
-                next_step_record.status = "CURRENT"
+            if dyn_next and dyn_next.get("needs_more_question") and dyn_next.get("question_en"):
+                act = dyn_next.get("action_type", "QUESTION_CHOICE")
+                cfg = (
+                    {
+                        "target_joint": dyn_next.get("target_joint", "SPINE"),
+                        "plane": "SAGITTAL_CORONAL",
+                        "target_duration_sec": 7,
+                        "sample_clip_available": True,
+                    }
+                    if act == "VIDEO_MOVEMENT"
+                    else {"choices": dyn_next.get("choices", [])}
+                )
+                self._insert_dynamic_step(
+                    exam=exam,
+                    insert_idx=current_step_record.step_index + 1,
+                    step_id=f"DYNAMIC_FOLLOWUP_{dyn_count + 1}",
+                    phase="ACTIVE_ROM" if act == "VIDEO_MOVEMENT" else "LOCALIZATION",
+                    title=dyn_next.get("title") or "Dynamic AI Follow-Up",
+                    operator_instruction=dyn_next.get("operator_instruction") or "Ask patient and record response.",
+                    patient_question=dyn_next["question_en"],
+                    patient_question_hi=dyn_next.get("question_hi"),
+                    action_type=act,
+                    input_config=cfg,
+                )
+
+        # Update ClinicalWorkflowManager state machine
+        wf = ClinicalWorkflowManager.from_dict(getattr(exam, "workflow_state", None) or {})
+        if step_def.action_type == "VIDEO_MOVEMENT":
+            for target_state, reason in [
+                (WorkflowState.MOVEMENT_PROTOCOL_SELECTION, "Movement protocol active"),
+                (WorkflowState.VIDEO_CAPTURE, "Video received"),
+                (WorkflowState.CV_ANALYSIS, "MediaPipe analysis started"),
+                (WorkflowState.POSE_TRACKING, "3D landmarks extracted"),
+                (WorkflowState.MOVEMENT_ANALYSIS, "Biomechanical metrics calculated"),
+                (WorkflowState.QUALITY_CONTROL, "Quality control evaluated"),
+                (WorkflowState.OPERATOR_VALIDATION, "Ready for operator validation"),
+            ]:
+                if wf.current_state != target_state:
+                    prev_state = wf.current_state.value
+                    wf.current_state = target_state
+                    wf.state_history.append({
+                        "from_state": prev_state,
+                        "to_state": target_state.value,
+                        "reason": reason,
+                        "timestamp": datetime.utcnow().isoformat(),
+                        "loop_count": wf.loop_count,
+                    })
+            if exam.measurements:
+                latest_m = exam.measurements[-1]
+                wf.evaluate_quality({
+                    "tracking_confidence_mean": latest_m.tracking_confidence_mean,
+                    "frames_total": latest_m.frames_total,
+                    "frames_tracked": latest_m.frames_tracked,
+                    "occlusion_detected": latest_m.occlusion_detected,
+                    "quality_rating": latest_m.quality_rating,
+                    "quality_warnings": latest_m.quality_warnings,
+                })
         else:
-            # Examination fully completed
+            wf.add_evidence({
+                "step_id": step_def.step_id,
+                "phase": step_def.phase,
+                "response_choice": response_choice,
+                "response_boolean": response_boolean,
+                "response_numeric": response_numeric,
+            })
+            if wf.current_state in [WorkflowState.PAIN_MAPPING, WorkflowState.INITIAL_INFO, WorkflowState.ADAPTIVE_QUESTIONS]:
+                wf.transition_to(WorkflowState.OPERATOR_RECORDING, f"Recorded {step_def.step_id}")
+                wf.transition_to(WorkflowState.INFO_VALIDATION, "Validated step submission")
+
+        # Advance state machine to next step (supports dynamically appended steps)
+        next_step_index = current_step_record.step_index + 1
+        next_step_record = (
+            self.db.query(ExaminationStepRecord)
+            .filter(
+                ExaminationStepRecord.examination_id == exam.id,
+                ExaminationStepRecord.step_index == next_step_index
+            )
+            .first()
+        )
+        if next_step_record:
+            exam.current_step_id = next_step_record.step_id
+            exam.current_step_index = next_step_index
+            next_step_record.status = "CURRENT"
+            if next_step_record.action_type == "VIDEO_MOVEMENT" and wf.current_state == WorkflowState.INFO_VALIDATION:
+                wf.transition_to(WorkflowState.MOVEMENT_PROTOCOL_SELECTION, f"Next movement: {next_step_record.step_id}")
+                wf.transition_to(WorkflowState.VIDEO_CAPTURE, "Awaiting video capture")
+            elif next_step_record.action_type != "VIDEO_MOVEMENT" and wf.current_state == WorkflowState.INFO_VALIDATION:
+                wf.transition_to(WorkflowState.ADAPTIVE_QUESTIONS, f"Next question: {next_step_record.step_id}")
+        else:
+            # Examination steps completed -> evaluate assessment decision
             exam.status = "COMPLETED"
             self._compile_synthesis(exam)
+            findings_dicts, meas_dicts = self._serialize_evidence(exam)
+            decision_res = wf.evaluate_assessment_decision(findings_dicts, meas_dicts)
+            exam.assessment_decision = decision_res
+            wf.current_state = (
+                WorkflowState.STRUCTURED_REPORT
+                if decision_res["decision"] == AssessmentDecisionResult.RELIABLE.value
+                else WorkflowState(decision_res.get("next_state", WorkflowState.STRUCTURED_REPORT.value))
+            )
 
+        exam.workflow_state = wf.to_dict()
         self.db.commit()
         self.db.refresh(exam)
         return exam
+
+    def _build_qa_history(self, exam: Examination) -> List[Dict[str, Any]]:
+        """Builds structured Q&A history from completed steps and submissions."""
+        history: List[Dict[str, Any]] = []
+        for s in exam.steps:
+            if s.submission or s.status == "COMPLETED":
+                sub = s.submission
+                ans = None
+                txt = None
+                if sub:
+                    txt = sub.response_text
+                    if sub.response_choice:
+                        ans = sub.response_choice
+                    elif sub.response_boolean is not None:
+                        ans = "YES" if sub.response_boolean else "NO"
+                    elif sub.response_numeric is not None:
+                        ans = f"{sub.response_numeric}/10"
+                history.append({
+                    "step_id": s.step_id,
+                    "title": s.title,
+                    "question_en": s.patient_question or s.operator_instruction,
+                    "answer_summary": ans or "Completed",
+                    "response_text": txt,
+                })
+        return history
+
+    def _insert_dynamic_step(
+        self,
+        exam: Examination,
+        insert_idx: int,
+        step_id: str,
+        phase: str,
+        title: str,
+        operator_instruction: str,
+        patient_question: str,
+        patient_question_hi: Optional[str],
+        action_type: str,
+        input_config: Dict[str, Any],
+    ):
+        """Inserts a dynamic step at insert_idx and shifts subsequent steps cleanly."""
+        later_steps = (
+            self.db.query(ExaminationStepRecord)
+            .filter(
+                ExaminationStepRecord.examination_id == exam.id,
+                ExaminationStepRecord.step_index >= insert_idx,
+            )
+            .order_by(ExaminationStepRecord.step_index.desc())
+            .all()
+        )
+        for ls in later_steps:
+            ls.step_index = ls.step_index + 1
+
+        new_rec = ExaminationStepRecord(
+            examination_id=exam.id,
+            step_id=step_id,
+            step_index=insert_idx,
+            phase=phase,
+            title=title,
+            operator_instruction=operator_instruction,
+            patient_question=patient_question,
+            patient_question_hi=patient_question_hi,
+            action_type=action_type,
+            input_config=input_config,
+            status="PENDING",
+        )
+        self.db.add(new_rec)
+        exam.total_steps = (exam.total_steps or len(exam.steps)) + 1
+        self.db.flush()
+
+    def _serialize_evidence(self, exam: Examination):
+        """Helper to serialize findings and measurements for assessment evaluation."""
+        findings_dicts = [
+            {
+                "id": f.id,
+                "source_category": f.source_category,
+                "title": f.title,
+                "description": f.description,
+                "severity": f.severity,
+            }
+            for f in (exam.findings or [])
+        ]
+        meas_dicts = [
+            {
+                "id": m.id,
+                "joint_name": m.joint_name,
+                "movement_type": m.movement_type,
+                "range_of_motion_deg": m.range_of_motion_deg,
+                "tracking_confidence_mean": m.tracking_confidence_mean,
+                "quality_rating": m.quality_rating,
+            }
+            for m in (exam.measurements or [])
+        ]
+        return findings_dicts, meas_dicts
+
+    def validate_measurement(
+        self,
+        exam_id: str,
+        decision: str,
+        reason: str = "",
+        corrections: Optional[Dict[str, Any]] = None,
+        measurement_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Operator Validation branching:
+        - ACCEPT -> Valid Evidence -> proceed toward Assessment Decision
+        - REJECT -> Correct / Re-record -> re-activate latest VIDEO_MOVEMENT step
+        - UNCERTAIN -> New Measurement -> select & append alternative protocol movement
+        """
+        exam = self.get_examination(exam_id)
+        if not exam:
+            raise ValueError("Examination not found")
+
+        decision_upper = decision.upper()
+        if decision_upper not in ("ACCEPT", "REJECT", "UNCERTAIN"):
+            raise ValueError(f"Invalid operator validation decision: {decision}")
+
+        wf = ClinicalWorkflowManager.from_dict(getattr(exam, "workflow_state", None) or {})
+        wf.current_state = WorkflowState.OPERATOR_VALIDATION
+        action_res = wf.process_operator_validation(decision_upper, reason or "", corrections)
+
+        validation_record = {
+            "decision": decision_upper,
+            "reason": reason,
+            "corrections": corrections,
+            "measurement_id": measurement_id,
+            "action": action_res["action"],
+            "timestamp": datetime.utcnow().isoformat(),
+        }
+        exam.operator_validation = validation_record
+
+        if decision_upper == "ACCEPT":
+            # Mark measurement evidence as operator-validated and run assessment check
+            finding = ClinicalFinding(
+                examination_id=exam.id,
+                source_category="CV_OBSERVATION",
+                code="OPERATOR_VALIDATED_EVIDENCE",
+                title="Operator Validated Kinematic Evidence",
+                description=f"Operator accepted objective movement measurement as valid evidence. {reason}".strip(),
+                severity="NORMAL",
+                is_provisional=False,
+            )
+            self.db.add(finding)
+            self.db.flush()
+
+            findings_dicts, meas_dicts = self._serialize_evidence(exam)
+            decision_res = wf.evaluate_assessment_decision(findings_dicts, meas_dicts)
+            exam.assessment_decision = decision_res
+
+        elif decision_upper == "REJECT":
+            # Re-open the most recent VIDEO_MOVEMENT step so operator can re-record
+            video_step = (
+                self.db.query(ExaminationStepRecord)
+                .filter(
+                    ExaminationStepRecord.examination_id == exam.id,
+                    ExaminationStepRecord.action_type == "VIDEO_MOVEMENT",
+                )
+                .order_by(ExaminationStepRecord.step_index.desc())
+                .first()
+            )
+            if video_step:
+                # Clear previous submission on that step so re-recording works cleanly
+                old_sub = (
+                    self.db.query(StepSubmission)
+                    .filter(StepSubmission.step_id == video_step.id)
+                    .first()
+                )
+                if old_sub:
+                    self.db.delete(old_sub)
+                for s in exam.steps:
+                    if s.status == "CURRENT":
+                        s.status = "PENDING"
+                video_step.status = "CURRENT"
+                video_step.completed_at = None
+                exam.status = "ACTIVE"
+                exam.current_step_id = video_step.step_id
+                exam.current_step_index = video_step.step_index
+
+        elif decision_upper == "UNCERTAIN" and action_res["action"] == "NEW_MEASUREMENT":
+            # Append a new movement protocol step for re-measurement
+            protocols = wf.select_movement_protocol(exam.selected_region, exam.point_analysis)
+            existing_ids = {s.step_id for s in exam.steps}
+            chosen = next((p for p in protocols if p["protocol_id"] not in existing_ids), protocols[0])
+            new_idx = len(exam.steps) + 1
+            new_step_id = f"{chosen['protocol_id']}_REMEASURE_{wf.loop_count}"
+            for s in exam.steps:
+                if s.status == "CURRENT":
+                    s.status = "COMPLETED"
+            new_step = ExaminationStepRecord(
+                examination_id=exam.id,
+                step_id=new_step_id,
+                step_index=new_idx,
+                phase="ACTIVE_ROM",
+                title=f"Re-Measurement: {chosen['title']}",
+                operator_instruction=f"Previous measurement marked uncertain ({reason or 'low certainty'}). Perform {chosen['title']} with clear side/frontal camera view.",
+                patient_question=f"Please perform {chosen['title']} clearly in front of the camera for verification.",
+                patient_question_hi="कृपया सही जांच के लिए कैमरे के सामने यह शारीरिक गतिविधि दोबारा धीरे-धीरे करें।",
+                action_type="VIDEO_MOVEMENT",
+                input_config={
+                    "target_joint": chosen.get("target_joint", "KNEE"),
+                    "plane": chosen.get("plane", "SAGITTAL"),
+                    "target_duration_sec": 7,
+                    "sample_clip_available": True,
+                },
+                status="CURRENT",
+            )
+            self.db.add(new_step)
+            exam.status = "ACTIVE"
+            exam.total_steps = new_idx
+            exam.current_step_id = new_step_id
+            exam.current_step_index = new_idx
+
+        exam.workflow_state = wf.to_dict()
+        self.db.commit()
+        self.db.refresh(exam)
+        return {
+            "validation": validation_record,
+            "action_result": action_res,
+            "examination": exam,
+        }
+
+    def run_assessment_decision(
+        self,
+        exam_id: str,
+        force_decision: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates all collected evidence and executes Assessment Decision branching:
+        - RELIABLE -> Continue to Structured Report
+        - CONFLICTING -> Generate Adaptive Follow-up Questions -> New Assessment loop
+        - UNSAFE -> Escalate immediately
+        """
+        exam = self.get_examination(exam_id)
+        if not exam:
+            raise ValueError("Examination not found")
+
+        wf = ClinicalWorkflowManager.from_dict(getattr(exam, "workflow_state", None) or {})
+        findings_dicts, meas_dicts = self._serialize_evidence(exam)
+
+        agg = assessment_engine.aggregate_evidence(
+            findings_dicts, meas_dicts, exam.point_analysis
+        )
+        conflicts = assessment_engine.detect_conflicts(findings_dicts, meas_dicts)
+        safety = assessment_engine.assess_safety(findings_dicts, exam.patient_age)
+
+        if force_decision and force_decision.upper() in ("RELIABLE", "CONFLICTING", "UNSAFE"):
+            decision_val = force_decision.upper()
+            decision_res = {
+                "decision": decision_val,
+                "confidence": 0.9 if decision_val == "RELIABLE" else 0.5,
+                "reason": notes or f"Clinician/Operator directed assessment: {decision_val}",
+                "action": {"RELIABLE": "CONTINUE", "CONFLICTING": "MORE_QUESTIONS", "UNSAFE": "ESCALATE"}[decision_val],
+                "next_state": {
+                    "RELIABLE": WorkflowState.STRUCTURED_REPORT.value,
+                    "CONFLICTING": WorkflowState.ADAPTIVE_QUESTIONS.value,
+                    "UNSAFE": WorkflowState.ESCALATED.value,
+                }[decision_val],
+                "conflicts": [c["description"] for c in conflicts],
+            }
+        else:
+            decision_res = wf.evaluate_assessment_decision(findings_dicts, meas_dicts)
+
+        decision_res["evidence_summary"] = agg
+        decision_res["detailed_conflicts"] = conflicts
+        decision_res["safety_assessment"] = safety
+        if notes:
+            decision_res["notes"] = notes
+
+        exam.assessment_decision = decision_res
+
+        if decision_res["decision"] == AssessmentDecisionResult.UNSAFE.value:
+            exam.status = "URGENT_REFERRAL"
+            exam.urgent_referral = True
+            exam.urgent_referral_reason = decision_res["reason"]
+            exam.referral_urgency = safety.get("urgency_level") or "EMERGENCY_IMMEDIATE"
+            wf.current_state = WorkflowState.ESCALATED
+        elif decision_res["decision"] == AssessmentDecisionResult.CONFLICTING.value:
+            # Generate adaptive questions to resolve conflicts
+            existing_responses = [
+                {
+                    "step_id": s.step_id,
+                    "response_choice": s.submission.response_choice if s.submission else None,
+                    "response_text": s.submission.response_text if s.submission else None,
+                }
+                for s in exam.steps
+            ]
+            adaptive_qs = wf.generate_adaptive_questions(
+                exam.point_analysis or {}, existing_responses, exam.selected_region
+            )
+            existing_step_ids = {s.step_id for s in exam.steps}
+            unanswered = [q for q in adaptive_qs if q["step_id"] not in existing_step_ids]
+            if not unanswered:
+                unanswered = [{
+                    "step_id": f"ADAPTIVE_CLARIFICATION_{wf.loop_count}",
+                    "phase": "LOCALIZATION",
+                    "title": "Clarification: Resolving Conflicting Findings",
+                    "action_type": "QUESTION_CHOICE",
+                    "patient_question": "To clarify conflicting test results, which best describes your current pain intensity during movement?",
+                    "patient_question_hi": "जांच के नतीजों को पक्का करने के लिए बताएं: हिलने-डुलने पर अभी दर्द कैसा महसूस हो रहा है?",
+                    "operator_instruction": "Resolve clinical discrepancy between patient report and objective movement metrics.",
+                    "input_config": {
+                        "choices": [
+                            {"value": "PAIN_MILD_MOVEMENT", "label": "Mild discomfort, movement is mostly possible"},
+                            {"value": "PAIN_MODERATE_GUARDING", "label": "Moderate pain with protective guarding"},
+                            {"value": "PAIN_SEVERE_UNABLE", "label": "Severe pain, unable to complete movement"},
+                        ]
+                    },
+                }]
+            q_def = unanswered[0]
+            new_idx = len(exam.steps) + 1
+            for s in exam.steps:
+                if s.status == "CURRENT":
+                    s.status = "COMPLETED"
+            new_step = ExaminationStepRecord(
+                examination_id=exam.id,
+                step_id=q_def["step_id"],
+                step_index=new_idx,
+                phase=q_def.get("phase", "LOCALIZATION"),
+                title=q_def["title"],
+                operator_instruction=q_def["operator_instruction"],
+                patient_question=q_def.get("patient_question"),
+                patient_question_hi=q_def.get("patient_question_hi"),
+                action_type=q_def["action_type"],
+                input_config=q_def.get("input_config") or {},
+                status="CURRENT",
+            )
+            self.db.add(new_step)
+            exam.status = "ACTIVE"
+            exam.total_steps = new_idx
+            exam.current_step_id = q_def["step_id"]
+            exam.current_step_index = new_idx
+            wf.current_state = WorkflowState.ADAPTIVE_QUESTIONS
+        else:
+            # RELIABLE -> advance to STRUCTURED_REPORT
+            wf.current_state = WorkflowState.STRUCTURED_REPORT
+            if exam.status == "ACTIVE":
+                exam.status = "COMPLETED"
+            self._compile_synthesis(exam)
+
+        exam.workflow_state = wf.to_dict()
+        self.db.commit()
+        self.db.refresh(exam)
+        return {
+            "assessment_decision": decision_res,
+            "examination": exam,
+        }
+
+    def verify_by_practitioner(
+        self,
+        exam_id: str,
+        clinician_name: str,
+        clinician_license: str,
+        diagnostic_impression: str,
+        recommended_plan: str,
+        verified_findings: Optional[List[str]] = None,
+        modifications: Optional[str] = None,
+        approved: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Practitioner Verification -> Approved Clinical Decision -> Auto-generate Follow-Up Plan.
+        """
+        exam = self.get_examination(exam_id)
+        if not exam:
+            raise ValueError("Examination not found")
+
+        verification = assessment_engine.create_practitioner_verification_record(
+            clinician_name=clinician_name,
+            clinician_license=clinician_license,
+            diagnostic_impression=diagnostic_impression,
+            recommended_plan=recommended_plan,
+            verified_findings=verified_findings,
+            modifications=modifications,
+        )
+        verification["approved"] = approved
+        verification["signed_at"] = verification["verified_at"]
+        exam.practitioner_verification = verification
+
+        # Persist clinician-confirmed finding
+        confirmed_finding = ClinicalFinding(
+            examination_id=exam.id,
+            source_category="CLINICIAN_CONFIRMED",
+            code="PRACTITIONER_VERIFIED_IMPRESSION",
+            title=f"Practitioner Verified: {clinician_name}",
+            description=f"Impression: {diagnostic_impression}. Plan: {recommended_plan}.",
+            severity="MODERATE",
+            anatomical_site=exam.selected_region,
+            is_provisional=False,
+        )
+        self.db.add(confirmed_finding)
+
+        # Update summary
+        exam.clinical_summary = (
+            f"{exam.clinical_summary or ''}\n\n"
+            f"[PRACTITIONER VERIFIED] {clinician_name} (Lic: {clinician_license}). "
+            f"Impression: {diagnostic_impression}. Plan: {recommended_plan}."
+        ).strip()
+
+        # Auto-generate Follow-Up Assessment Plan
+        _, meas_dicts = self._serialize_evidence(exam)
+        severity = "SEVERE" if exam.urgent_referral else "MODERATE"
+        if not exam.follow_up_plan:
+            exam.follow_up_plan = assessment_engine.generate_follow_up_plan(
+                diagnosis=diagnostic_impression,
+                severity=severity,
+                region=exam.selected_region,
+                measurements=meas_dicts,
+            )
+
+        wf = ClinicalWorkflowManager.from_dict(getattr(exam, "workflow_state", None) or {})
+        wf.current_state = WorkflowState.APPROVED_DECISION if approved else WorkflowState.PRACTITIONER_VERIFICATION
+        wf.state_history.append({
+            "from_state": WorkflowState.PRACTITIONER_VERIFICATION.value,
+            "to_state": wf.current_state.value,
+            "reason": f"Verified by {clinician_name} ({clinician_license})",
+            "timestamp": datetime.utcnow().isoformat(),
+            "loop_count": wf.loop_count,
+        })
+        exam.workflow_state = wf.to_dict()
+        if exam.status == "ACTIVE":
+            exam.status = "COMPLETED"
+
+        self.db.commit()
+        self.db.refresh(exam)
+        return {
+            "practitioner_verification": verification,
+            "follow_up_plan": exam.follow_up_plan,
+            "examination": exam,
+        }
+
+    def schedule_follow_up(
+        self,
+        exam_id: str,
+        follow_up_days: Optional[int] = None,
+        notes: Optional[str] = None,
+        reassessment_items: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Configures or updates the Follow-Up Assessment schedule and transitions workflow."""
+        exam = self.get_examination(exam_id)
+        if not exam:
+            raise ValueError("Examination not found")
+
+        _, meas_dicts = self._serialize_evidence(exam)
+        verif = exam.practitioner_verification or {}
+        diagnosis = verif.get("diagnostic_impression") or exam.selected_region.replace("_", " ").title()
+        severity = "SEVERE" if exam.urgent_referral else "MODERATE"
+
+        plan = assessment_engine.generate_follow_up_plan(
+            diagnosis=diagnosis,
+            severity=severity,
+            region=exam.selected_region,
+            measurements=meas_dicts,
+        )
+        if follow_up_days is not None and follow_up_days > 0:
+            from datetime import timedelta
+            plan["follow_up_days"] = follow_up_days
+            plan["follow_up_date"] = (datetime.utcnow() + timedelta(days=follow_up_days)).isoformat()
+            plan["instructions_hi"] = assessment_engine._translate_follow_up_instructions(follow_up_days, severity)
+        if notes:
+            plan["clinician_notes"] = notes
+        if reassessment_items:
+            plan["reassessment_items"] = reassessment_items
+
+        exam.follow_up_plan = plan
+        wf = ClinicalWorkflowManager.from_dict(getattr(exam, "workflow_state", None) or {})
+        wf.current_state = WorkflowState.FOLLOW_UP
+        wf.state_history.append({
+            "from_state": WorkflowState.APPROVED_DECISION.value,
+            "to_state": WorkflowState.FOLLOW_UP.value,
+            "reason": f"Follow-up scheduled in {plan['follow_up_days']} days",
+            "timestamp": datetime.utcnow().isoformat(),
+            "loop_count": wf.loop_count,
+        })
+        exam.workflow_state = wf.to_dict()
+
+        self.db.commit()
+        self.db.refresh(exam)
+        return {
+            "follow_up_plan": plan,
+            "examination": exam,
+        }
 
     def _compile_synthesis(self, exam: Examination):
         """Synthesizes all collected clinical findings into an integrated clinical summary."""

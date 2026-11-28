@@ -14,6 +14,7 @@ import urllib.request
 import json
 import logging
 from app.protocols.base import ProtocolStepDef
+from app.protocols.multi_region_protocols import get_protocol_for_region
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -104,8 +105,8 @@ class AnatomicalPointAnalyzer:
     def _enrich_with_cloud_llm(result: Dict[str, Any]) -> Dict[str, Any]:
         """
         Queries Ollama LLM via DynamicQuestionEngine to dynamically generate
-        diagnostic questions (replacing static questions when online), differential diagnoses,
-        clinical pearls, and tailored movement instructions. Silently falls back if offline.
+        region-specific red-flag questions, diagnostic questions, provocative questions,
+        palpation prompts, and movement instructions.
         """
         from app.services.dynamic_question_engine import dynamic_question_engine
 
@@ -119,13 +120,14 @@ class AnatomicalPointAnalyzer:
             region_name=region_disp,
             side=side,
             anatomical_structures=structures,
+            point_coords=result.get("point"),
         )
         if not dyn:
             result["cloud_ai_insights"] = {
-                "model_used": "Built-in Clinical Knowledge Engine (LLM Fallback)",
+                "model_used": "Anatomical Structural Engine (Dynamic LLM Unavailable)",
                 "differential_diagnosis": diffs,
                 "clinical_pearl": pearl,
-                "targeted_treatment_insight": "Evidence-based regional protocol active.",
+                "targeted_treatment_insight": "Dynamic LLM unavailable; physical movement & palpation assessment active.",
                 "status": "OFFLINE_FALLBACK",
             }
             return result
@@ -139,21 +141,43 @@ class AnatomicalPointAnalyzer:
             "model_used": f"{settings.OLLAMA_MODEL} (Dynamic AI Doctor)",
             "differential_diagnosis": model_diffs,
             "clinical_pearl": model_pearl,
-            "targeted_treatment_insight": "Live dynamic clinical questioning active.",
+            "targeted_treatment_insight": "100% dynamic clinical questioning active.",
             "status": "ONLINE",
         }
 
-        # Replace static diagnostic questions with dynamically generated LLM questions
         if dyn.get("diagnostic_questions"):
             result["clinical_decisions"]["diagnostic_questions"] = dyn["diagnostic_questions"]
 
-        # Enrich red flag question if LLM generated valid English + Devanagari Hindi
         rf_dyn = dyn.get("red_flag")
-        if isinstance(rf_dyn, dict) and rf_dyn.get("question_en") and rf_dyn.get("question_hi"):
+        if isinstance(rf_dyn, dict) and rf_dyn.get("question_en"):
             result["clinical_decisions"]["red_flags"]["question_en"] = rf_dyn["question_en"]
-            result["clinical_decisions"]["red_flags"]["question_hi"] = rf_dyn["question_hi"]
+            result["clinical_decisions"]["red_flags"]["question_hi"] = rf_dyn.get("question_hi")
             if rf_dyn.get("condition"):
                 result["clinical_decisions"]["red_flags"]["condition"] = rf_dyn["condition"]
+            if rf_dyn.get("alert_reason"):
+                result["clinical_decisions"]["red_flags"]["alert_reason"] = rf_dyn["alert_reason"]
+
+        if isinstance(dyn.get("provocative_test"), dict):
+            existing_tests = result["clinical_decisions"].get("recommended_tests", [])
+            non_choice_tests = [t for t in existing_tests if t.get("action_type") != "QUESTION_CHOICE"]
+            # Insert dynamic provocative test before palpation
+            palp_tests = [t for t in non_choice_tests if t.get("action_type") == "PALPATION_SCORE"]
+            other_tests = [t for t in non_choice_tests if t.get("action_type") != "PALPATION_SCORE"]
+            result["clinical_decisions"]["recommended_tests"] = other_tests + [dyn["provocative_test"]] + palp_tests
+
+        if isinstance(dyn.get("palpation_question"), dict):
+            result["clinical_decisions"]["palpation_question"] = dyn["palpation_question"]
+
+        if isinstance(dyn.get("movement_instruction"), dict):
+            mv = dyn["movement_instruction"]
+            for t in result["clinical_decisions"].get("recommended_tests", []):
+                if t.get("action_type") == "VIDEO_MOVEMENT" and mv.get("instruction_en"):
+                    t["instruction_en"] = mv["instruction_en"]
+                    if mv.get("instruction_hi"):
+                        t["instruction_hi"] = mv["instruction_hi"]
+                    if mv.get("title"):
+                        t["title"] = mv["title"]
+                    break
 
         return result
 
@@ -1111,6 +1135,8 @@ class AnatomicalPointAnalyzer:
 
     @staticmethod
     def _build_profile(point, normal, side, aspect, region_id, display_name, muscle, nerve, tissue, action, rf_en, rf_hi, rf_cond, dq, tests, rx, differentials=None, pearl=None) -> Dict[str, Any]:
+        # Only retain physical CV movement and palpation targets; all questions are generated dynamically by DynamicQuestionEngine
+        structural_tests = [t for t in (tests or []) if t.get("action_type") in ("VIDEO_MOVEMENT", "PALPATION_SCORE")]
         return {
             "point": point,
             "normal": normal,
@@ -1127,13 +1153,13 @@ class AnatomicalPointAnalyzer:
             "clinical_decisions": {
                 "red_flags": {
                     "condition": rf_cond,
-                    "question_en": rf_en,
-                    "question_hi": rf_hi,
+                    "question_en": None,
+                    "question_hi": None,
                     "alert_reason": f"Suspected {rf_cond}. Urgent clinician evaluation mandated.",
                     "urgency": "EMERGENCY_IMMEDIATE" if "Hemorrhage" in rf_cond or "Cardiovascular" in rf_cond or "Cauda" in rf_cond or "Compartment" in rf_cond else "URGENT_EVALUATION"
                 },
-                "diagnostic_questions": dq,
-                "recommended_tests": tests,
+                "diagnostic_questions": [],
+                "recommended_tests": structural_tests,
                 "treatment_plan": rx,
                 "differential_diagnosis": differentials or [],
                 "clinical_pearl": pearl or ""
@@ -1155,46 +1181,56 @@ class AnatomicalPointAnalyzer:
 
         decisions = point_analysis.get("clinical_decisions")
         if not decisions:
-            return get_protocol_for_region(point_analysis.get("region_id", "RIGHT_KNEE"))
+            if isinstance(point_analysis.get("point"), dict):
+                point_analysis = cls.analyze_point(
+                    point_analysis["point"],
+                    normal=point_analysis.get("normal"),
+                    side_hint=point_analysis.get("side"),
+                    enrich_llm=True,
+                )
+                decisions = point_analysis.get("clinical_decisions")
+            if not decisions:
+                return get_protocol_for_region(point_analysis.get("region_id", "RIGHT_KNEE"))
+
+        steps: List[ProtocolStepDef] = []
 
         rf = decisions.get("red_flags", {})
-        rf_step = ProtocolStepDef(
-            step_id=f"RED_FLAG_{point_analysis.get('region_id', 'POINT')}",
-            phase="RED_FLAGS",
-            title=f"{point_analysis.get('display_name', 'Focal Point')} - Red Flag Safety Screen",
-            operator_instruction=f"Screen for emergency conditions ({rf.get('condition', 'Emergency Red Flags')}). If patient affirms, immediate clinical escalation is mandated.",
-            patient_question=rf.get("question_en", "Are you experiencing severe progressive numbness, weakness, or unexplained fever?"),
-            patient_question_hi=rf.get("question_hi", "क्या आपको अचानक सुन्नपन, कमजोरी या तेज बुखार महसूस हो रहा है?"),
-            action_type="QUESTION_BOOLEAN",
-            input_config={"guidance": f"Rule out {rf.get('condition', 'Red flags')}."},
-            is_red_flag=True,
-            abort_on_true=True,
-            red_flag_alert_reason=rf.get("alert_reason", "Emergency clinical red flag suspected"),
-            urgency_level=rf.get("urgency", "EMERGENCY_IMMEDIATE")
-        )
+        if rf.get("question_en"):
+            steps.append(
+                ProtocolStepDef(
+                    step_id=f"RED_FLAG_{point_analysis.get('region_id', 'POINT')}",
+                    phase="RED_FLAGS",
+                    title=f"{point_analysis.get('display_name', 'Focal Point')} - Red Flag Safety Screen",
+                    operator_instruction=f"Screen for emergency conditions ({rf.get('condition', 'Emergency Red Flags')}). If patient affirms, immediate clinical escalation is mandated.",
+                    patient_question=rf["question_en"],
+                    patient_question_hi=rf.get("question_hi"),
+                    action_type="QUESTION_BOOLEAN",
+                    input_config={"guidance": f"Rule out {rf.get('condition', 'Red flags')}."},
+                    is_red_flag=True,
+                    abort_on_true=True,
+                    red_flag_alert_reason=rf.get("alert_reason", "Emergency clinical red flag suspected"),
+                    urgency_level=rf.get("urgency", "EMERGENCY_IMMEDIATE")
+                )
+            )
 
-        steps: List[ProtocolStepDef] = [rf_step]
-
-        # Diagnostic question steps (use LLM dynamic choices when available)
+        # Diagnostic question steps (strictly dynamic choices, no hardcoded fallback)
         for i, q in enumerate(decisions.get("diagnostic_questions", []), 1):
-            q_choices = q.get("choices") or [
-                {"value": "SUDDEN_HIGH_IMPACT", "label": "Sudden sharp onset during high-intensity or explosive movement"},
-                {"value": "BLUNT_TRAUMA_CONTUSION", "label": "Direct blunt impact or collision (contusion)"},
-                {"value": "GRADUAL_OVERUSE", "label": "Gradual repetitive overuse or postural strain"},
-                {"value": "NOCTURNAL_REST_ACHE", "label": "Constant dull ache, worse at night or with rest"}
-            ]
+            q_choices = q.get("choices") or []
+            action_type = "QUESTION_CHOICE" if len(q_choices) >= 2 else "QUESTION_BOOLEAN"
             steps.append(
                 ProtocolStepDef(
                     step_id=f"SYMPTOM_DIAGNOSTIC_{i}_{point_analysis['region_id']}",
                     phase="LOCALIZATION",
-                    title=f"Diagnostic Assessment: {q.get('id', 'SYMPTOM')}",
-                    operator_instruction="Gather detailed patient-reported onset mechanism, pain behavior, and functional limitations.",
+                    title=f"Dynamic Clinical Assessment: {q.get('id', 'SYMPTOM')}",
+                    operator_instruction="Ask the patient this dynamic question and record their response.",
                     patient_question=q["prompt_en"],
                     patient_question_hi=q.get("prompt_hi"),
-                    action_type="QUESTION_CHOICE",
-                    input_config={"choices": q_choices}
+                    action_type=action_type,
+                    input_config={"choices": q_choices} if action_type == "QUESTION_CHOICE" else {}
                 )
             )
+
+        palp_dyn = decisions.get("palpation_question") or {}
 
         # Recommended test steps
         for test in decisions.get("recommended_tests", []):
@@ -1217,19 +1253,23 @@ class AnatomicalPointAnalyzer:
                     )
                 )
             elif test["action_type"] == "PALPATION_SCORE":
+                palp_en = palp_dyn.get("prompt_en") or (
+                    f"When direct pressure is applied to that exact point on your {point_analysis['display_name']}, how severe is the pain on a scale of 0 to 10?"
+                )
+                palp_hi = palp_dyn.get("prompt_hi") or test.get("instruction_hi")
                 steps.append(
                     ProtocolStepDef(
                         step_id="PALPATION_TENDERNESS",
                         phase="PALPATION",
                         title=test["title"],
                         operator_instruction=f"Palpate directly at 3D point [{point_analysis['point'].get('x'):.2f}, {point_analysis['point'].get('y'):.2f}, {point_analysis['point'].get('z'):.2f}]. Rate tenderness.",
-                        patient_question=f"When direct pressure is applied to that exact point on your {point_analysis['display_name']}, how severe is the pain on a scale of 0 to 10?",
-                        patient_question_hi=f"जब उस खास बिंदु पर उंगली से दबाया जाता है, तो 0 से 10 के पैमाने पर कितना दर्द महसूस होता है?",
+                        patient_question=palp_en,
+                        patient_question_hi=palp_hi,
                         action_type="PALPATION_SCORE",
                         input_config={"min_value": 0, "max_value": 10, "unit": "NRS (0-10)"}
                     )
                 )
-            else:
+            elif test["action_type"] == "QUESTION_CHOICE" and len(test.get("choices") or []) >= 2:
                 steps.append(
                     ProtocolStepDef(
                         step_id=test["test_id"],
@@ -1239,13 +1279,7 @@ class AnatomicalPointAnalyzer:
                         patient_question=test.get("instruction_en"),
                         patient_question_hi=test.get("instruction_hi"),
                         action_type="QUESTION_CHOICE",
-                        input_config={
-                            "choices": [
-                                {"value": "NEGATIVE_NORMAL", "label": "Negative: No reproduction of focal pain or functional deficit"},
-                                {"value": "POSITIVE_MILD_PAIN", "label": "Positive: Mild to moderate pain reproduction without instability"},
-                                {"value": "POSITIVE_SEVERE_PAIN", "label": "Positive: Severe sharp pain reproduction or gross functional giving way"}
-                            ]
-                        }
+                        input_config={"choices": test["choices"]}
                     )
                 )
 
@@ -1324,6 +1358,8 @@ class AnatomicalPointAnalyzer:
         has_ant_arm = any("ELBOW" in p.get("region_id", "") or "WRIST" in p.get("region_id", "") or "ARM" in p.get("region_id", "") for p in points_detail)
 
         # --- A. POSTERIOR SYNDROMES (Spine, Sciatica, Neck Radiation) ---
+        doc_questions: List[Dict[str, Any]] = []
+        provocative: List[Dict[str, Any]] = []
 
         # 1. Posterior Sciatica Pattern (Lumbar/Gluteal -> Posterior Thigh/Calf)
         if (not is_primarily_anterior) and (has_post_lumbar or has_post_gluteal) and has_post_leg:
@@ -1336,29 +1372,6 @@ class AnatomicalPointAnalyzer:
 
             doc_greeting_en = "Hello, I am Dr. AI, your orthopedic specialist. I have closely reviewed the pain line you marked running from your lower back through your buttock down your leg. Let us examine what is causing this nerve to be pinched."
             doc_greeting_hi = "नमस्ते, मैं आपका AI ऑर्थोपेडिक डॉक्टर हूँ। आपकी 3D बॉडी पर चुनी गई दर्द की लाइन (कमर से कूल्हे और पैर तक) को मैंने देखा है। आइए जांच करते हैं कि कौन सी नस दब रही है।"
-
-            doc_questions = [
-                {
-                    "id": "Q_DOCTOR_SCIATICA_NATURE",
-                    "prompt_en": "Does the pain feel like an electric current, burning sensation, or sharp tingling that shoots down your thigh into your calf or foot?",
-                    "prompt_hi": "क्या यह दर्द करंट के झटके, जलन या तेज चुभन की तरह कमर से जांघ और पिंडली तक नीचे जाता है?",
-                    "choices": [
-                        {"value": "ELECTRIC_SHOOTING", "label": "Yes: Sharp electric shock / burning shooting down the leg (हाँ, करंट जैसा तेज खिंचाव नीचे जाता है)"},
-                        {"value": "DULL_LOCAL_ACHE", "label": "No: Mostly a dull deep ache in hip without shooting (नहीं, केवल कूल्हे व जांघ में भारीपन रहता है)"},
-                        {"value": "INTERMITTENT_NUMBNESS", "label": "Numbness and pins-and-needles in toes/sole (पैर के पंजों में सुन्नपन और चींटियां चलना)"}
-                    ]
-                },
-                {
-                    "id": "Q_DOCTOR_SCIATICA_TRIGGERS",
-                    "prompt_en": "Does bending forward to touch your toes, coughing, sneezing, or sitting on a low chair trigger sharp pain in your leg?",
-                    "prompt_hi": "क्या आगे झुकने, खांसने, छींकने या नीचे बैठने पर पैर में तेज दर्द बढ़ जाता है?",
-                    "choices": [
-                        {"value": "AGGRAVATED_BY_FLEXION_COUGH", "label": "Yes: Bending forward & coughing intensely worsens leg pain (हाँ, आगे झुकने व खांसने पर बहुत बढ़ता है)"},
-                        {"value": "AGGRAVATED_BY_WALKING_ONLY", "label": "Worse while standing/walking, relieved by sitting (चलने पर पैर भर जाता है, बैठने पर आराम मिलता है)"},
-                        {"value": "CONSTANT_NO_CHANGE", "label": "Constant pain regardless of posture (लगातार एक जैसा दर्द रहता है)"}
-                    ]
-                }
-            ]
 
             movements = [
                 {
@@ -1376,16 +1389,6 @@ class AnatomicalPointAnalyzer:
                     "instruction_hi": "पीठ के बल सीधे लेट जाएं। घुटने को बिना मोड़े दर्द वाले पैर को ऊपर सीधा उठाएं।",
                     "action_type": "VIDEO_MOVEMENT",
                     "target_joint": "HIP"
-                }
-            ]
-
-            provocative = [
-                {
-                    "test_id": "TEST_FAIR_PIRIFORMIS",
-                    "title": "FAIR Piriformis Adduction Maneuver",
-                    "instruction_en": "Lie on your back, bend your knee to 90°, and gently pull it across your body toward your opposite shoulder. Does this pinch deep in your buttock?",
-                    "instruction_hi": "लेटकर घुटने को 90 डिग्री मोड़ें और विपरीत कंधे की तरफ खींचें। क्या कूल्हे के अंदर तेज दर्द होता है?",
-                    "action_type": "QUESTION_CHOICE"
                 }
             ]
 
@@ -1408,29 +1411,6 @@ class AnatomicalPointAnalyzer:
 
             doc_greeting_en = "Hello, I am Dr. AI, your orthopedic specialist. I have analyzed the extensive pain path across your entire spine, from your neck to your lower back and hips. We will evaluate your vertebral posture, muscle spasm, and spinal strain."
             doc_greeting_hi = "नमस्ते, मैं आपका AI ऑर्थोपेडिक डॉक्टर हूँ। मैंने देखा कि आपके दर्द की रेखा गर्दन से लेकर पीठ, कमर और कूल्हे तक है। आइए आपकी रीढ़ की हड्डी और मांसपेशियों के तनाव की जांच करते हैं।"
-
-            doc_questions = [
-                {
-                    "id": "Q_DOCTOR_AXIAL_OCCUPATION",
-                    "prompt_en": "Do you regularly carry heavy sacks or loads on your head/shoulders, or spend long hours working bent forward in farming or construction?",
-                    "prompt_hi": "क्या आप सिर या कंधे पर भारी वजन/बोरी उठाते हैं, या खेतों-मजदूरी में घंटों झुककर काम करते हैं?",
-                    "choices": [
-                        {"value": "HEAVY_HEAD_LOADING", "label": "Yes: Regularly carry heavy loads on head / shoulders (हाँ, सिर या कंधे पर भारी वजन ढोते हैं)"},
-                        {"value": "PROLONGED_BENDING", "label": "Yes: Prolonged forward stooping and heavy farm labor (हाँ, घंटों झुककर खेत या मजदूरी का काम करते हैं)"},
-                        {"value": "SEDENTARY_POSTURE", "label": "No: Long hours sitting in desk/vehicle posture (नहीं, घंटों एक ही जगह बैठकर काम करते हैं)"}
-                    ]
-                },
-                {
-                    "id": "Q_DOCTOR_AXIAL_STIFFNESS",
-                    "prompt_en": "Does your entire back feel stiff like a tight board when getting out of bed in the morning, requiring 20-30 minutes of warm-up?",
-                    "prompt_hi": "क्या सुबह सोकर उठने पर पूरी रीढ़ रस्सी या तख्ते जैसी अकड़ी हुई महसूस होती है, जिसे सामान्य होने में 20-30 मिनट लगते हैं?",
-                    "choices": [
-                        {"value": "MORNING_STIFFNESS_MARKED", "label": "Yes: Severe morning stiffness, feels tight until moving (हाँ, सुबह पूरी पीठ अकड़ी रहती है)"},
-                        {"value": "EVENING_FATIGUE_WORSE", "label": "Worse in the evening after hard physical work (शाम को काम करने के बाद दर्द ज्यादा बढ़ता है)"},
-                        {"value": "MILD_DISCOMFORT", "label": "Mild dull tightness throughout the day (दिनभर हल्का भारीपन बना रहता है)"}
-                    ]
-                }
-            ]
 
             movements = [
                 {
@@ -1481,18 +1461,6 @@ class AnatomicalPointAnalyzer:
             doc_greeting_en = "Hello, I am Dr. AI. I notice the pain line radiates from your cervical spine down your arm. Let us check for cervical disc compression or brachial nerve irritation."
             doc_greeting_hi = "नमस्ते, मैं आपका AI डॉक्टर हूँ। आपकी गर्दन से कंधे व हाथ तक नस का खिंचाव दिख रहा है। आइए जांच करते हैं कि कौन सी नस दब रही है।"
 
-            doc_questions = [
-                {
-                    "id": "Q_DOCTOR_CERVICAL_PINS",
-                    "prompt_en": "Do you experience tingling, pins-and-needles, or numbness in your fingers or forearm when turning your neck?",
-                    "prompt_hi": "क्या गर्दन घुमाने पर हाथ की उंगलियों में झनझनाहट, सुन्नपन या चींटियां चलने जैसा लगता है?",
-                    "choices": [
-                        {"value": "PINS_IN_FINGERS", "label": "Yes: Tingling & numbness in fingers/hand (हाँ, उंगलियों व हाथ में झनझनाहट होती है)"},
-                        {"value": "SHOULDER_ACHE_ONLY", "label": "No: Pain is localized to neck & top of shoulder (नहीं, केवल गर्दन व कंधे के ऊपर दर्द है)"}
-                    ]
-                }
-            ]
-
             movements = [
                 {
                     "test_id": "TEST_CERVICAL_ACTIVE_ROTATION",
@@ -1503,7 +1471,6 @@ class AnatomicalPointAnalyzer:
                     "target_joint": "CERVICAL_SPINE"
                 }
             ]
-            provocative = []
             differentials = [
                 "C5-C7 Cervical Disc Radiculopathy (गर्दन की नस दबना)",
                 "Cervical Spondylosis with Trapezius Myospasm (गर्दन का घिसाव व अकड़न)",
@@ -1524,19 +1491,6 @@ class AnatomicalPointAnalyzer:
 
             doc_greeting_en = f"Hello, I am Dr. AI. I have reviewed the front pain path mapped across your {side_str} thigh, knee, and shin. Let us evaluate your patellofemoral alignment and tibial stress."
             doc_greeting_hi = f"नमस्ते, मैं आपका AI डॉक्टर हूँ। आपके {side_str} पैर के आगे जांघ, घुटने और पिंडली में दर्द की रेखा को मैंने देखा है। आइए जांच करते हैं।"
-
-            doc_questions = [
-                {
-                    "id": "Q_ANT_KNEE_STAIRS",
-                    "prompt_en": "Does walking down stairs, squatting, or sitting with bent knees for long durations intensify the ache in front of your knee or shin?",
-                    "prompt_hi": "क्या सीढ़ियां उतरने, उकड़ू बैठने या घुटने मोड़कर देर तक बैठने पर घुटने के आगे या पिंडली में तेज दर्द होता है?",
-                    "choices": [
-                        {"value": "WORSE_STAIRS_SQUAT", "label": "Yes: Deep ache worsens significantly with stairs and squatting (हाँ, सीढ़ियां उतरने व बैठने पर दर्द बढ़ता है)"},
-                        {"value": "RUNNING_SHIN_ACHE", "label": "Aching along the shin bone after prolonged walking/running (चलने-दौड़ने पर पिंडली की हड्डी में दर्द होता है)"},
-                        {"value": "MILD_REST_PAIN", "label": "Dull ache present even at rest (बैठे रहने पर भी हल्का दर्द बना रहता है)"}
-                    ]
-                }
-            ]
 
             movements = [
                 {
@@ -1578,18 +1532,6 @@ class AnatomicalPointAnalyzer:
 
             doc_greeting_en = f"Hello, I am Dr. AI. I have reviewed the pain points marked along your {side_str} chest and abdomen. Let us examine the muscle and rib wall."
             doc_greeting_hi = f"नमस्ते, मैं आपका AI डॉक्टर हूँ। आपके सीने और पेट पर चिह्नित दर्द के बिंदुओं को मैंने देखा है।"
-
-            doc_questions = [
-                {
-                    "id": "Q_THORACOABDOMINAL_BREATH",
-                    "prompt_en": "Does taking a deep breath, coughing, or twisting your torso recreate the sharp pain?",
-                    "prompt_hi": "क्या गहरी सांस लेने, खांसने या शरीर को घुमाने पर सीने या पेट में चुभन होती है?",
-                    "choices": [
-                        {"value": "SHARP_ON_BREATH", "label": "Yes: Deep breathing or coughing triggers sharp stitch (हाँ, सांस खींचने या खांसने पर तेज चुभता है)"},
-                        {"value": "CONSTANT_ACHE", "label": "No: Constant muscular ache (नहीं, लगातार भारीपन रहता है)"}
-                    ]
-                }
-            ]
 
             movements = [
                 {
@@ -1634,15 +1576,6 @@ class AnatomicalPointAnalyzer:
             doc_greeting_en = f"Hello, I am Dr. AI. I have reviewed the {len(points)} painful locations you marked on your {region_name}. Let us examine the cause of your discomfort."
             doc_greeting_hi = f"नमस्ते, मैं आपका AI डॉक्टर हूँ। आपके {region_name} पर चिह्नित {len(points)} दर्द के बिंदुओं को मैंने देखा है। आइए जांच करते हैं।"
 
-            # Aggregate questions and tests from all unique touched regions
-            doc_questions = []
-            seen_q_ids = set()
-            for pt_det in points_detail:
-                for q in pt_det.get("clinical_decisions", {}).get("diagnostic_questions", []):
-                    if q["id"] not in seen_q_ids:
-                        seen_q_ids.add(q["id"])
-                        doc_questions.append(q)
-
             movements = []
             seen_m_ids = set()
             for pt_det in points_detail:
@@ -1651,15 +1584,6 @@ class AnatomicalPointAnalyzer:
                         seen_m_ids.add(m.get("test_id"))
                         movements.append(m)
 
-            provocative = []
-            seen_p_ids = set()
-            for pt_det in points_detail:
-                for t in pt_det.get("clinical_decisions", {}).get("recommended_tests", []):
-                    if t.get("action_type") != "VIDEO_MOVEMENT" and t.get("test_id") not in seen_p_ids:
-                        seen_p_ids.add(t.get("test_id"))
-                        provocative.append(t)
-
-            # Aggregate differentials strictly from the touched regions
             differentials = []
             for pt_det in points_detail:
                 for diff in pt_det.get("clinical_decisions", {}).get("differential_diagnosis", []):
@@ -1671,7 +1595,7 @@ class AnatomicalPointAnalyzer:
 
             pearl = first_analysis.get("clinical_decisions", {}).get("clinical_pearl", "")
 
-        # Always add guided palpation for each marked point
+        # Always add guided palpation target for each marked point
         for i, pt_detail in enumerate(points_detail, 1):
             pt_coord = pt_detail.get("point", {})
             provocative.append({
@@ -1683,28 +1607,44 @@ class AnatomicalPointAnalyzer:
                 "input_config": {"min_value": 0, "max_value": 10, "unit": "NRS (0-10)"}
             })
 
-        # Dynamically generate path questions & movement guidance via Ollama LLM (when online)
+        # Dynamically generate ALL questions (red flag, diagnostic, provocative, palpation, movement) via DynamicQuestionEngine
+        red_flag_data: Optional[Dict[str, Any]] = None
+        palpation_question: Optional[Dict[str, Any]] = None
         try:
             from app.services.dynamic_question_engine import dynamic_question_engine
             first_structs = points_detail[0].get("anatomical_structures", {}) if points_detail else {}
+            first_coord = points_detail[0].get("point") if points_detail else None
             dyn_path = dynamic_question_engine.generate_initial_clinical_questions(
                 region_name=pattern_title_en,
                 side=affected_side,
                 anatomical_structures=first_structs,
                 points_summary=path_summary_en,
+                point_coords=first_coord,
             )
-            if dyn_path and dyn_path.get("diagnostic_questions"):
-                doc_questions = dyn_path["diagnostic_questions"]
-            if dyn_path and isinstance(dyn_path.get("movement_instruction"), dict) and dyn_path["movement_instruction"].get("instruction_en") and not movements:
-                mv = dyn_path["movement_instruction"]
-                movements.append({
-                    "test_id": f"TEST_DYN_MOVEMENT_{primary_region}",
-                    "title": mv.get("title") or "Camera-Guided Physical Movement",
-                    "instruction_en": mv.get("instruction_en"),
-                    "instruction_hi": mv.get("instruction_hi") or "कैमरे के सामने निर्देशानुसार शारीरिक गतिविधि करें।",
-                    "action_type": "VIDEO_MOVEMENT",
-                    "target_joint": mv.get("target_joint", "SPINE"),
-                })
+            if dyn_path:
+                if dyn_path.get("diagnostic_questions"):
+                    doc_questions = dyn_path["diagnostic_questions"]
+                if isinstance(dyn_path.get("red_flag"), dict) and dyn_path["red_flag"].get("question_en"):
+                    red_flag_data = dyn_path["red_flag"]
+                if isinstance(dyn_path.get("provocative_test"), dict):
+                    provocative.insert(0, dyn_path["provocative_test"])
+                if isinstance(dyn_path.get("palpation_question"), dict):
+                    palpation_question = dyn_path["palpation_question"]
+                if isinstance(dyn_path.get("movement_instruction"), dict) and dyn_path["movement_instruction"].get("instruction_en"):
+                    mv = dyn_path["movement_instruction"]
+                    if not movements:
+                        movements.append({
+                            "test_id": f"TEST_DYN_MOVEMENT_{primary_region}",
+                            "title": mv.get("title") or "Camera-Guided Physical Movement",
+                            "instruction_en": mv.get("instruction_en"),
+                            "instruction_hi": mv.get("instruction_hi") or "कैमरे के सामने निर्देशानुसार शारीरिक गतिविधि करें।",
+                            "action_type": "VIDEO_MOVEMENT",
+                            "target_joint": mv.get("target_joint", "SPINE"),
+                        })
+                    else:
+                        movements[0]["instruction_en"] = mv["instruction_en"]
+                        if mv.get("instruction_hi"):
+                            movements[0]["instruction_hi"] = mv["instruction_hi"]
         except Exception as dyn_exc:
             logger.info(f"[analyze_pain_path] Dynamic LLM enrichment skipped: {dyn_exc}")
 
@@ -1720,9 +1660,11 @@ class AnatomicalPointAnalyzer:
             "path_summary_hi": path_summary_hi,
             "doctor_consultation_greeting_en": doc_greeting_en,
             "doctor_consultation_greeting_hi": doc_greeting_hi,
+            "red_flag": red_flag_data,
             "doctor_questions": doc_questions,
             "recommended_physical_movements": movements,
             "provocative_tests": provocative,
+            "palpation_question": palpation_question,
             "differential_diagnosis": differentials,
             "clinical_pearl": pearl,
             "points_detail": points_detail
@@ -1731,26 +1673,44 @@ class AnatomicalPointAnalyzer:
     @classmethod
     def generate_protocol_steps_for_path(cls, path_analysis: Dict[str, Any]) -> List[ProtocolStepDef]:
         """
-        Synthesizes examination steps for a multi-point or radiation path examination,
-        structured as an empathetic, authentic doctor consultation:
-        1. Doctor Greeting & Clinical History (Doctor asks questions)
-        2. Red-Flag Emergency Screening
-        3. Real Camera-Guided Physical Movements (MediaPipe CV Kinematics)
-        4. Provocative Orthopedic Tests (SLR, FAIR, etc.)
-        5. Guided Landmark Palpation
+        Synthesizes examination steps for a multi-point or radiation path examination
+        using ONLY dynamically generated questions (zero hardcoded interview or follow-up questions):
+        1. Dynamic Doctor Consultation Questions
+        2. Dynamic Region-Specific Red-Flag Screen
+        3. Camera-Guided Physical Movements (MediaPipe CV Kinematics)
+        4. Dynamic Provocative Tests & Landmark Palpation
         """
         steps: List[ProtocolStepDef] = []
         reg_id = path_analysis.get("primary_region", "CUSTOM_PATH")
 
-        # Step 1: Doctor Consultation Ingestion & Symptoms
-        for i, q in enumerate(path_analysis.get("doctor_questions", []), 1):
-            choices = q.get("choices")
-            if not choices:
-                choices = [
-                    {"value": "YES_SEVERE", "label": "Yes: Severe pain / pronounced limitation (हाँ, बहुत तेज दर्द है)"},
-                    {"value": "MODERATE_INTERMITTENT", "label": "Moderate / Intermittent discomfort (हल्का या बीच-बीच में होता है)"},
-                    {"value": "NO_NONE", "label": "No / Not present (नहीं, ऐसा नहीं होता)"}
-                ]
+        doc_qs = list(path_analysis.get("doctor_questions") or [])
+        if not doc_qs:
+            try:
+                from app.services.dynamic_question_engine import dynamic_question_engine
+                first_structs = (path_analysis.get("points_detail") or [{}])[0].get("anatomical_structures")
+                dyn_seed = dynamic_question_engine.generate_next_followup_step(
+                    region_name=path_analysis.get("pattern_title_en") or reg_id,
+                    side=path_analysis.get("affected_side", "RIGHT"),
+                    patient_age=None,
+                    patient_gender=None,
+                    qa_history=[],
+                    measurements=[],
+                    anatomical_structures=first_structs,
+                )
+                if dyn_seed and dyn_seed.get("question_en"):
+                    doc_qs.append({
+                        "id": "PATH_DYN_SEED_1",
+                        "prompt_en": dyn_seed["question_en"],
+                        "prompt_hi": dyn_seed.get("question_hi"),
+                        "choices": dyn_seed.get("choices") or [],
+                    })
+            except Exception as seed_exc:
+                logger.info(f"[generate_protocol_steps_for_path] Seed question generation skipped: {seed_exc}")
+
+        # Step 1: Dynamic Doctor Consultation Questions
+        for i, q in enumerate(doc_qs, 1):
+            choices = q.get("choices") or []
+            action_type = "QUESTION_CHOICE" if len(choices) >= 2 else "QUESTION_BOOLEAN"
             steps.append(
                 ProtocolStepDef(
                     step_id=f"DOCTOR_CONSULT_{i}_{reg_id}",
@@ -1759,28 +1719,30 @@ class AnatomicalPointAnalyzer:
                     operator_instruction=f"Doctor asks: {q.get('prompt_en')}",
                     patient_question=q.get("prompt_en"),
                     patient_question_hi=q.get("prompt_hi"),
-                    action_type="QUESTION_CHOICE",
-                    input_config={"choices": choices}
+                    action_type=action_type,
+                    input_config={"choices": choices} if action_type == "QUESTION_CHOICE" else {}
                 )
             )
 
-        # Step 2: Red Flag Safety Screen
-        steps.append(
-            ProtocolStepDef(
-                step_id=f"RED_FLAG_{reg_id}",
-                phase="RED_FLAGS",
-                title=f"Safety Screening: Rule Out Emergency Spinal / Vascular Conditions",
-                operator_instruction="Screen for emergency neurological compromise (cauda equina, fracture, infection).",
-                patient_question="Do you have any loss of bowel or bladder control, numbness in the groin/saddle area, fever, or sudden leg giving way?",
-                patient_question_hi="क्या मल-मूत्र पर नियंत्रण खोना, जांघों के बीच सुन्नपन, तेज बुखार या पैर का अचानक लड़खड़ाना महसूस हुआ है?",
-                action_type="QUESTION_BOOLEAN",
-                input_config={"guidance": "Rule out Cauda Equina Syndrome / Severe Neurological Compression."},
-                is_red_flag=True,
-                abort_on_true=True,
-                red_flag_alert_reason="Suspected Cauda Equina Syndrome or Acute Neurological Emergency",
-                urgency_level="EMERGENCY_IMMEDIATE_ER"
+        # Step 2: Dynamic Region-Specific Red Flag Safety Screen (never hardcoded Cauda Equina)
+        rf = path_analysis.get("red_flag")
+        if isinstance(rf, dict) and rf.get("question_en"):
+            steps.append(
+                ProtocolStepDef(
+                    step_id=f"RED_FLAG_{reg_id}",
+                    phase="RED_FLAGS",
+                    title=f"Safety Screening: {rf.get('condition', 'Emergency Red Flag Screen')}",
+                    operator_instruction=f"Screen for emergency conditions ({rf.get('condition', 'Red Flags')}) specific to {reg_id}.",
+                    patient_question=rf["question_en"],
+                    patient_question_hi=rf.get("question_hi"),
+                    action_type="QUESTION_BOOLEAN",
+                    input_config={"guidance": f"Rule out {rf.get('condition', 'Emergency condition')}."},
+                    is_red_flag=True,
+                    abort_on_true=True,
+                    red_flag_alert_reason=rf.get("alert_reason", f"Red flag symptom reported for {reg_id}"),
+                    urgency_level="EMERGENCY_IMMEDIATE"
+                )
             )
-        )
 
         # Step 3: Camera-Guided Physical Movements (Real Video Kinematics)
         for mov in path_analysis.get("recommended_physical_movements", []):
@@ -1791,7 +1753,7 @@ class AnatomicalPointAnalyzer:
                     title=f"🏃 Physical Movement Test: {mov['title']}",
                     operator_instruction=mov.get("instruction_en", "Perform physical movement in front of camera."),
                     patient_question=f"Doctor instructs: {mov.get('instruction_en')}",
-                    patient_question_hi=f"डॉक्टर निर्देश: {mov.get('instruction_hi')}",
+                    patient_question_hi=f"डॉक्टर निर्देश: {mov.get('instruction_hi')}" if mov.get("instruction_hi") else None,
                     action_type="VIDEO_MOVEMENT",
                     input_config={
                         "target_joint": mov.get("target_joint", "SPINE_LUMBAR"),
@@ -1802,38 +1764,36 @@ class AnatomicalPointAnalyzer:
                 )
             )
 
-        # Step 4: Provocative Tests & Landmark Palpations
+        palp_dyn = path_analysis.get("palpation_question") or {}
+
+        # Step 4: Dynamic Provocative Tests & Landmark Palpations
         for prov in path_analysis.get("provocative_tests", []):
             if prov.get("action_type") == "PALPATION_SCORE":
+                palp_en = palp_dyn.get("prompt_en") or prov.get("instruction_en")
+                palp_hi = palp_dyn.get("prompt_hi") or prov.get("instruction_hi")
                 steps.append(
                     ProtocolStepDef(
                         step_id=prov["test_id"],
                         phase="PALPATION",
                         title=f"📍 {prov['title']}",
                         operator_instruction=prov.get("instruction_en", "Apply pressure and score tenderness."),
-                        patient_question=prov.get("instruction_en"),
-                        patient_question_hi=prov.get("instruction_hi"),
+                        patient_question=palp_en,
+                        patient_question_hi=palp_hi,
                         action_type="PALPATION_SCORE",
                         input_config={"min_value": 0, "max_value": 10, "unit": "NRS (0-10)"}
                     )
                 )
-            else:
+            elif len(prov.get("choices") or []) >= 2:
                 steps.append(
                     ProtocolStepDef(
                         step_id=prov["test_id"],
                         phase="FUNCTIONAL_TEST",
                         title=f"🔬 {prov['title']}",
-                        operator_instruction=prov.get("instruction_en", "Perform provocative orthopedic maneuver."),
+                        operator_instruction=prov.get("instruction_en", "Perform dynamic provocative test."),
                         patient_question=prov.get("instruction_en"),
                         patient_question_hi=prov.get("instruction_hi"),
                         action_type="QUESTION_CHOICE",
-                        input_config={
-                            "choices": [
-                                {"value": "NEGATIVE_NORMAL", "label": "Negative: No reproduction of radiating pain (सामान्य - दर्द नहीं हुआ)"},
-                                {"value": "POSITIVE_MILD_PAIN", "label": "Positive: Mild radiating pain reproduced (हल्का दर्द पैर में गया)"},
-                                {"value": "POSITIVE_SEVERE_PAIN", "label": "Positive: Severe shooting electric shock reproduced (तेज करंट जैसा दर्द उठा)"}
-                            ]
-                        }
+                        input_config={"choices": prov["choices"]}
                     )
                 )
 

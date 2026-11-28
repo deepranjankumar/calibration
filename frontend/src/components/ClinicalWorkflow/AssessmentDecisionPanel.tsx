@@ -29,7 +29,7 @@ export const AssessmentDecisionPanel: React.FC<AssessmentDecisionPanelProps> = (
       <div className="flex items-center justify-between">
         <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
           <GitBranch className="w-3.5 h-3.5 text-cyan-400" />
-          Assessment Decision Engine (निर्णय इंजन)
+          Assessment Decision Engine
         </span>
         {decision && (
           <span
@@ -80,7 +80,7 @@ export const AssessmentDecisionPanel: React.FC<AssessmentDecisionPanelProps> = (
           className="py-1.5 px-2 bg-emerald-950 hover:bg-emerald-900 border border-emerald-600/60 text-emerald-200 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
         >
           <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-          Reliable → Report
+          Reliable
         </button>
         <button
           type="button"
@@ -89,7 +89,7 @@ export const AssessmentDecisionPanel: React.FC<AssessmentDecisionPanelProps> = (
           className="py-1.5 px-2 bg-amber-950 hover:bg-amber-900 border border-amber-600/60 text-amber-200 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
         >
           <HelpCircle className="w-3 h-3 text-amber-400" />
-          Conflicting → Loop
+          Conflicting
         </button>
         <button
           type="button"
@@ -98,7 +98,7 @@ export const AssessmentDecisionPanel: React.FC<AssessmentDecisionPanelProps> = (
           className="py-1.5 px-2 bg-red-950 hover:bg-red-900 border border-red-600/60 text-red-200 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
         >
           <AlertTriangle className="w-3 h-3 text-red-400" />
-          Unsafe → Escalate
+          Unsafe
         </button>
       </div>
 

@@ -15,6 +15,7 @@ export interface StepInputConfig {
   choices?: Array<{
     value: string;
     label: string;
+    label_hi?: string;
     zone?: string;
     mesh_pin?: { x: number; y: number; z: number };
   }>;
@@ -93,6 +94,35 @@ export interface PatientCalibration {
   detected_body_part?: DetectedBodyPart | null;
 }
 
+export interface BodyMovementMetric {
+  joint_id: string;
+  label: string;
+  label_hi: string;
+  min_deg: number;
+  max_deg: number;
+  rom_deg: number;
+  peak_velocity_dps: number;
+  is_active_movement: boolean;
+}
+
+export interface VideoCalibrationParameters {
+  video_fps?: number;
+  video_resolution?: string;
+  frames_total?: number;
+  frames_tracked?: number;
+  mean_confidence?: number;
+  occlusion_detected?: boolean;
+  estimated_height_cm?: number;
+  shoulder_width_m?: number;
+  hip_width_m?: number;
+  torso_height_m?: number;
+  right_thigh_length_m?: number;
+  right_shin_length_m?: number;
+  posture?: string;
+  detected_region?: string;
+  calibration_confidence?: number;
+}
+
 export interface TimeSeriesSample {
   time_sec: number;
   flexion_angle_deg: number;
@@ -100,6 +130,7 @@ export interface TimeSeriesSample {
   hip?: [number, number] | null;
   knee?: [number, number] | null;
   ankle?: [number, number] | null;
+  joint_angles?: Record<string, number> | null;
   frame_landmarks_3d?: Landmark3D[] | null;
 }
 
@@ -119,6 +150,21 @@ export interface BiomechanicalMeasurement {
   quality_rating: 'HIGH' | 'ACCEPTABLE' | 'POOR_OCCLUDED' | 'UNRELIABLE';
   timeseries_data?: TimeSeriesSample[] | null;
   quality_warnings?: string[] | null;
+  kinematic_profile?: {
+    body_movements?: BodyMovementMetric[];
+    calibration_parameters?: VideoCalibrationParameters;
+    pipeline_stages?: {
+      video_preprocessing?: { fps?: number; resolution?: string; stabilization_shift_px?: number; clahe_enhanced_frames?: number };
+      frame_extraction?: { frames_extracted?: number; duration_sec?: number };
+      person_segmentation?: { silhouette_frames?: number; mean_area_ratio?: number; mean_aspect_ratio?: number; mean_solidity?: number };
+      pose_estimation?: { landmarks_per_frame?: number; joints_tracked?: number };
+      camera_calibration?: { scale_m_per_px?: number; view_angle?: string; tilt_deg?: number; perspective_depth_ratio?: number };
+      landmark_validation?: { mean_confidence?: number; quality_rating?: string; corrected_frames?: number; occlusion_detected?: boolean };
+      temporal_processing?: { smoothing_window?: number; jitter_reduction_pct?: number };
+      movement_calculations?: { primary_rom_deg?: number; peak_velocity_dps?: number; bilateral_symmetry_pct?: number; symmetry_by_pair?: Record<string, number> };
+      movement_assessment?: { status?: string; active_joints?: string[]; summary?: string };
+    };
+  } | null;
   calculated_at: string;
 }
 

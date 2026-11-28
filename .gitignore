@@ -2,3 +2,4 @@ frontend/node_modules
 backend/venv
 backend/uploads
 backend/static
+backend/models/mithi-v2-flash/.cache

@@ -37,7 +37,7 @@ export const QualityControlPanel: React.FC<QualityControlPanelProps> = ({
           ) : (
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
           )}
-          Quality Control (गुणवत्ता जांच)
+          Quality Control
         </span>
         <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${badgeStyle}`}>
           {rating} • {compositePct}%

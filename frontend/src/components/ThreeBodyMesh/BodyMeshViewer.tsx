@@ -20,8 +20,10 @@ import type {
   Point3D,
   PointAnalysis,
   PainPathAnalysis,
+  TimeSeriesSample,
 } from '../../types/examination';
 import { analyzeBodyPoint } from '../../services/api';
+import { ErrorBoundary } from '../ErrorBoundary';
 import {
   Eye,
   Play,
@@ -75,6 +77,7 @@ interface BodyMeshViewerProps {
   onStartPointExam?: (point: Point3D, analysis: PointAnalysis) => void;
   onClearPoint?: () => void;
   onApplyClinicalFinding?: (title: string, description: string, severity: string) => void;
+  onFrameChange?: (frame: TimeSeriesSample | null, idx: number) => void;
 }
 
 const BODY_CENTER: [number, number, number] = [0, -0.05, 0];
@@ -104,6 +107,7 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
   onStartPointExam,
   onClearPoint,
   onApplyClinicalFinding,
+  onFrameChange,
 }) => {
   const controlsRef = useRef<OrbitControlsType>(null);
 
@@ -121,7 +125,7 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
   // Doctor Clinical Physical Examination Directive Mode
   const [doctorExamDirective, setDoctorExamDirective] = useState<DoctorExamDirective>('STAND_NEUTRAL');
   const [isSpeakingInstruction, setIsSpeakingInstruction] = useState<boolean>(false);
-  const [showDirectiveBanner, setShowDirectiveBanner] = useState<boolean>(true);
+  const [showDirectiveBanner, setShowDirectiveBanner] = useState<boolean>(false);
 
   // Motion replay state
   const [isPlayingMotion, setIsPlayingMotion] = useState(false);
@@ -179,7 +183,6 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
       setViewerMode('DIRECTIVES');
       setIsPlayingMotion(true);
       setCurrentFrameIdx(0);
-      setShowDirectiveBanner(true);
     }
     prevMeasurementsCountRef.current = measurements.length;
   }, [measurements.length, videoMeasurementFrames.length, onSelectDoctorDirective]);
@@ -270,6 +273,10 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
 
   const activeFrameData = activeSequenceFrames.length > 0 ? activeSequenceFrames[currentFrameIdx] : null;
 
+  useEffect(() => {
+    onFrameChange?.(activeFrameData, currentFrameIdx);
+  }, [activeFrameData, currentFrameIdx, onFrameChange]);
+
   const handlePointSelect = async (pt: Point3D) => {
     if (onAddPointToPath) {
       onAddPointToPath(pt);
@@ -349,7 +356,6 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
       onSelectDoctorDirective(dir);
     }
     setCurrentFrameIdx(0);
-    setShowDirectiveBanner(true);
 
     if (dir !== 'STAND_NEUTRAL') {
       setViewerMode('DIRECTIVES');
@@ -599,12 +605,7 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
                 onStartPointExam(activePoint, activeAnalysis);
               } else if (selectedPoints && selectedPoints.length > 0) {
                 const firstPt = selectedPoints[0];
-                const fallbackAnalysis = activeAnalysis || ({
-                  region_id: selectedRegion || 'LUMBAR_SPINE',
-                  side: affectedSide,
-                  display_name: 'Selected Tissue',
-                } as any);
-                onStartPointExam(firstPt, fallbackAnalysis);
+                onStartPointExam(firstPt, activeAnalysis as any);
               }
             }}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white font-extrabold text-xs rounded-xl shadow-lg border border-emerald-400/60 transition-all cursor-pointer pointer-events-auto transform hover:scale-[1.03] animate-pulse"
@@ -674,6 +675,7 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
 
       {/* 3D WebGL Canvas */}
       <div className="relative flex-1 w-full min-h-0">
+        <ErrorBoundary fallbackTitle="3D Body Viewer Recovery">
         <Canvas>
           <PerspectiveCamera makeDefault position={[0, 0.0, 3.2]} fov={40} />
           <ambientLight intensity={0.85} />
@@ -759,6 +761,7 @@ export const BodyMeshViewer: React.FC<BodyMeshViewerProps> = ({
             maxPolarAngle={Math.PI / 2 + 0.15}
           />
         </Canvas>
+        </ErrorBoundary>
       </div>
 
       {/* ========================================================================= */}

@@ -3,6 +3,8 @@ import uuid
 import shutil
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Body
+from fastapi.responses import Response
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from pathlib import Path
 
@@ -390,7 +392,6 @@ def validate_measurement_endpoint(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-
 @router.post("/{exam_id}/assessment-decision")
 def assessment_decision_endpoint(
     exam_id: str,
@@ -416,7 +417,6 @@ def assessment_decision_endpoint(
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-
 
 @router.post("/{exam_id}/practitioner-verify")
 def practitioner_verify_endpoint(
@@ -449,7 +449,6 @@ def practitioner_verify_endpoint(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-
 @router.post("/{exam_id}/follow-up")
 def follow_up_endpoint(
     exam_id: str,
@@ -471,3 +470,41 @@ def follow_up_endpoint(
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+class TTSSpeakRequest(BaseModel):
+    text: Optional[str] = None
+    text_hi: Optional[str] = None
+    lang: str = "bilingual"
+    voice: str = "ahana"
+
+
+@router.get("/tts/info")
+def get_tts_info():
+    """Returns Mithi v2 Flash Indian female voice capabilities and status."""
+    from app.services.tts_service import mithi_tts_service, MITHI_FEMALE_VOICES, DEFAULT_FEMALE_VOICE
+    return {
+        "engine": "Mithi v2 Flash (Oomni/mithi-v2-flash)",
+        "available": mithi_tts_service.is_available(),
+        "default_voice": DEFAULT_FEMALE_VOICE,
+        "female_voices": list(MITHI_FEMALE_VOICES),
+        "languages": ["hi", "en", "bilingual"],
+    }
+
+
+@router.post("/tts/speak")
+def synthesize_tts_audio(payload: TTSSpeakRequest):
+    """Synthesizes Hindi, Indian English, or Bilingual WAV audio using Mithi v2 Flash Indian female voice."""
+    from app.services.tts_service import mithi_tts_service
+    try:
+        wav_bytes = mithi_tts_service.synthesize_wav(
+            text=payload.text,
+            text_hi=payload.text_hi,
+            lang=payload.lang,
+            voice=payload.voice,
+        )
+        return Response(content=wav_bytes, media_type="audio/wav")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Mithi TTS unavailable: {str(e)}")

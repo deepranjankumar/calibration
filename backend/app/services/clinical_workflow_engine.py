@@ -43,6 +43,7 @@ class WorkflowState(str, Enum):
 
 class OperatorValidationResult(str, Enum):
     ACCEPT = "ACCEPT"
+    CORRECT = "CORRECT"
     REJECT = "REJECT"
     UNCERTAIN = "UNCERTAIN"
 
@@ -88,8 +89,10 @@ class ClinicalWorkflowManager:
         ],
         WorkflowState.OPERATOR_VALIDATION: [
             WorkflowState.ASSESSMENT_DECISION,     # ACCEPT
-            WorkflowState.VIDEO_CAPTURE,            # REJECT → re-record
-            WorkflowState.MOVEMENT_PROTOCOL_SELECTION,  # UNCERTAIN → new measurement
+            WorkflowState.ADAPTIVE_QUESTIONS,      # ACCEPT -> next follow-up question
+            WorkflowState.CV_ANALYSIS,             # CORRECT -> reprocess video
+            WorkflowState.VIDEO_CAPTURE,           # REJECT -> re-record
+            WorkflowState.MOVEMENT_PROTOCOL_SELECTION,  # UNCERTAIN -> new measurement
         ],
         WorkflowState.ASSESSMENT_DECISION: [
             WorkflowState.STRUCTURED_REPORT,        # RELIABLE → continue
@@ -442,7 +445,15 @@ class ClinicalWorkflowManager:
             return {
                 "action": "PROCEED_TO_ASSESSMENT",
                 "next_state": WorkflowState.ASSESSMENT_DECISION.value,
-                "message": "Measurement accepted. Proceeding to assessment decision.",
+                "message": "Measurement accepted. Analyzing for next clinical step.",
+            }
+        elif decision == OperatorValidationResult.CORRECT.value:
+            self.loop_count += 1
+            self.transition_to(WorkflowState.CV_ANALYSIS, f"Practitioner correction requested: {reason}")
+            return {
+                "action": "REPROCESS_VIDEO",
+                "next_state": WorkflowState.CV_ANALYSIS.value,
+                "message": f"Reprocessing recorded video with corrections ({reason}).",
             }
         elif decision == OperatorValidationResult.REJECT.value:
             self.transition_to(WorkflowState.VIDEO_CAPTURE, f"Operator rejected: {reason}")
@@ -591,240 +602,55 @@ class ClinicalWorkflowManager:
         return conflicts
 
     def generate_adaptive_questions(
-        self, 
+        self,
         pain_mapping: Dict[str, Any],
         existing_responses: List[Dict[str, Any]],
         region_id: str
     ) -> List[Dict[str, Any]]:
         """
-        Generates adaptive follow-up questions based on:
-        1. Pain mapping coordinates and identified anatomical structures
-        2. Previously given answers
-        3. Identified body region
+        Generates dynamic adaptive follow-up questions via DynamicQuestionEngine
+        based on pain mapping, anatomical structures, and prior answers.
         """
-        questions = []
-        answered_ids = {r.get("step_id") for r in existing_responses}
-        region_upper = region_id.upper()
+        from app.services.dynamic_question_engine import dynamic_question_engine
 
-        # Safety screening questions (always first)
-        safety_questions = self._get_safety_questions(region_upper, answered_ids)
-        questions.extend(safety_questions)
-
-        # Region-specific diagnostic questions
-        if any(k in region_upper for k in ["LUMBAR", "SPINE", "BACK"]):
-            questions.extend(self._get_spine_questions(answered_ids, existing_responses))
-        if any(k in region_upper for k in ["KNEE"]):
-            questions.extend(self._get_knee_questions(answered_ids, existing_responses))
-        if any(k in region_upper for k in ["CERVICAL", "NECK"]):
-            questions.extend(self._get_neck_questions(answered_ids, existing_responses))
-        if any(k in region_upper for k in ["SHOULDER"]):
-            questions.extend(self._get_shoulder_questions(answered_ids, existing_responses))
-        if any(k in region_upper for k in ["HIP", "GLUTEAL"]):
-            questions.extend(self._get_hip_questions(answered_ids, existing_responses))
-
-        # Adaptive: if previous responses indicate radiating pain, add neuropathy questions
-        response_texts = " ".join([
-            (r.get("response_text", "") or "") + " " + (r.get("response_choice", "") or "")
+        qa_history = [
+            {
+                "step_id": r.get("step_id"),
+                "title": r.get("title") or r.get("step_id"),
+                "question_en": r.get("question_en") or "",
+                "answer_summary": r.get("response_choice") or r.get("answer_summary") or "",
+                "response_text": r.get("response_text"),
+            }
             for r in existing_responses
-        ]).lower()
+        ]
+        structs = pain_mapping.get("anatomical_structures") if isinstance(pain_mapping, dict) else None
+        side = pain_mapping.get("side") or pain_mapping.get("affected_side") or "RIGHT"
 
-        if any(kw in response_texts for kw in ["tingling", "numbness", "shooting", "electric", "झुनझुनी", "सुन्न"]):
-            questions.extend(self._get_neuropathy_followup_questions(answered_ids))
+        dyn = dynamic_question_engine.generate_next_followup_step(
+            region_name=region_id,
+            side=side,
+            patient_age=None,
+            patient_gender=None,
+            qa_history=qa_history,
+            measurements=[],
+            anatomical_structures=structs,
+        )
+        if not dyn or not dyn.get("needs_more_question") or not dyn.get("question_en"):
+            return []
 
-        if any(kw in response_texts for kw in ["swelling", "warm", "red", "सूजन", "गरम"]):
-            questions.extend(self._get_inflammatory_followup_questions(answered_ids))
-
-        return questions
-
-    def _get_safety_questions(self, region_upper: str, answered_ids: set) -> List[Dict[str, Any]]:
-        """Red flag safety screening questions."""
-        questions = []
-        if "ADAPTIVE_SAFETY_TRAUMA" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_SAFETY_TRAUMA",
-                "phase": "RED_FLAGS",
-                "title": "Safety Screen: Acute Trauma / Fracture",
-                "action_type": "QUESTION_BOOLEAN",
-                "is_red_flag": True,
-                "patient_question": "Have you experienced sudden severe trauma, a fall, or direct impact that could cause a fracture?",
-                "patient_question_hi": "क्या आपको अचानक कोई गंभीर चोट लगी, गिरे या किसी चीज की जोरदार टक्कर लगी जिससे हड्डी टूट सकती हो?",
-                "operator_instruction": "Screen for acute fracture or traumatic injury. If YES → urgent referral.",
-            })
-        if "ADAPTIVE_SAFETY_NEURO" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_SAFETY_NEURO",
-                "phase": "RED_FLAGS",
-                "title": "Safety Screen: Neurological Emergency",
-                "action_type": "QUESTION_BOOLEAN",
-                "is_red_flag": True,
-                "patient_question": "Do you have sudden loss of bowel/bladder control, saddle area numbness, or progressive leg weakness?",
-                "patient_question_hi": "क्या पेशाब-पाखाना पर काबू नहीं रहा, नीचे का हिस्सा सुन्न है या पैरों में बढ़ती कमजोरी है?",
-                "operator_instruction": "Screen for Cauda Equina Syndrome or spinal cord compression. If YES → emergency referral.",
-            })
-        return questions
-
-    def _get_spine_questions(self, answered_ids: set, existing_responses: list) -> List[Dict[str, Any]]:
-        questions = []
-        if "ADAPTIVE_SPINE_ONSET" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_SPINE_ONSET",
-                "phase": "LOCALIZATION",
-                "title": "Pain Onset & Duration",
-                "action_type": "QUESTION_CHOICE",
-                "patient_question": "When did this back pain start, and how long have you had it?",
-                "patient_question_hi": "यह कमर दर्द कब शुरू हुआ और कितने दिनों से है?",
-                "operator_instruction": "Determine onset type and chronicity.",
-                "input_config": {
-                    "choices": [
-                        {"value": "ACUTE_SUDDEN", "label": "Sudden onset (< 1 week)"},
-                        {"value": "SUBACUTE", "label": "Gradual (1-6 weeks)"},
-                        {"value": "CHRONIC", "label": "Chronic (> 6 weeks)"},
-                        {"value": "RECURRENT", "label": "Recurrent episodes"},
-                    ]
-                },
-            })
-        if "ADAPTIVE_SPINE_RADIATION" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_SPINE_RADIATION",
-                "phase": "LOCALIZATION",
-                "title": "Pain Radiation Pattern",
-                "action_type": "QUESTION_CHOICE",
-                "patient_question": "Does the pain stay in your back or does it travel down into your leg/foot?",
-                "patient_question_hi": "क्या दर्द सिर्फ कमर में है या पैर या पंजे तक भी जाता है?",
-                "operator_instruction": "Assess for radiculopathy vs mechanical back pain.",
-                "input_config": {
-                    "choices": [
-                        {"value": "LOCAL_ONLY", "label": "Stays in back only"},
-                        {"value": "TO_BUTTOCK", "label": "Radiates to buttock"},
-                        {"value": "BELOW_KNEE", "label": "Shoots below knee / foot"},
-                        {"value": "BOTH_LEGS", "label": "Both legs (bilateral)"},
-                    ]
-                },
-            })
-        return questions
-
-    def _get_knee_questions(self, answered_ids: set, existing_responses: list) -> List[Dict[str, Any]]:
-        questions = []
-        if "ADAPTIVE_KNEE_LOCKING" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_KNEE_LOCKING",
-                "phase": "FUNCTIONAL_TEST",
-                "title": "Knee Locking or Giving Way",
-                "action_type": "QUESTION_CHOICE",
-                "patient_question": "Does your knee lock, catch, or suddenly give way while walking or climbing stairs?",
-                "patient_question_hi": "क्या आपका घुटना चलते या सीढ़ी चढ़ते समय अटक जाता है या अचानक मुड़ जाता है?",
-                "operator_instruction": "Assess for meniscal tear or ligament instability.",
-                "input_config": {
-                    "choices": [
-                        {"value": "NO_LOCKING", "label": "No locking or giving way"},
-                        {"value": "OCCASIONAL_CATCH", "label": "Occasional catching/clicking"},
-                        {"value": "TRUE_LOCKING", "label": "True locking (cannot extend)"},
-                        {"value": "GIVING_WAY", "label": "Knee gives way / buckles"},
-                    ]
-                },
-            })
-        return questions
-
-    def _get_neck_questions(self, answered_ids: set, existing_responses: list) -> List[Dict[str, Any]]:
-        questions = []
-        if "ADAPTIVE_NECK_ARM" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_NECK_ARM",
-                "phase": "LOCALIZATION",
-                "title": "Neck Pain Radiation to Arm/Hand",
-                "action_type": "QUESTION_CHOICE",
-                "patient_question": "Does your neck pain travel into your arm, hand, or fingers?",
-                "patient_question_hi": "क्या गर्दन का दर्द बाजू, हाथ या उंगलियों तक जाता है?",
-                "operator_instruction": "Assess for cervical radiculopathy.",
-                "input_config": {
-                    "choices": [
-                        {"value": "NECK_ONLY", "label": "Stays in neck only"},
-                        {"value": "TO_SHOULDER", "label": "Radiates to shoulder"},
-                        {"value": "TO_ARM_HAND", "label": "Shoots into arm/hand/fingers"},
-                        {"value": "BILATERAL_ARMS", "label": "Both arms affected"},
-                    ]
-                },
-            })
-        return questions
-
-    def _get_shoulder_questions(self, answered_ids: set, existing_responses: list) -> List[Dict[str, Any]]:
-        questions = []
-        if "ADAPTIVE_SHOULDER_OVERHEAD" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_SHOULDER_OVERHEAD",
-                "phase": "FUNCTIONAL_TEST",
-                "title": "Overhead Reach Difficulty",
-                "action_type": "QUESTION_CHOICE",
-                "patient_question": "Can you raise your arm above your head, and does it cause pain?",
-                "patient_question_hi": "क्या आप अपना हाथ सिर के ऊपर उठा पाते हैं? क्या उठाने पर दर्द होता है?",
-                "operator_instruction": "Assess for rotator cuff pathology or impingement.",
-                "input_config": {
-                    "choices": [
-                        {"value": "FULL_PAINLESS", "label": "Full range, no pain"},
-                        {"value": "FULL_PAINFUL", "label": "Full range but painful"},
-                        {"value": "PARTIAL", "label": "Cannot reach overhead"},
-                        {"value": "FROZEN", "label": "Severely restricted (frozen)"},
-                    ]
-                },
-            })
-        return questions
-
-    def _get_hip_questions(self, answered_ids: set, existing_responses: list) -> List[Dict[str, Any]]:
-        questions = []
-        if "ADAPTIVE_HIP_SITTING" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_HIP_SITTING",
-                "phase": "LOCALIZATION",
-                "title": "Pain on Prolonged Sitting",
-                "action_type": "QUESTION_BOOLEAN",
-                "patient_question": "Does sitting for more than 30 minutes make your hip/buttock pain worse?",
-                "patient_question_hi": "क्या 30 मिनट से ज्यादा बैठने पर कूल्हे या नितंब का दर्द बढ़ जाता है?",
-                "operator_instruction": "Assess for piriformis syndrome or ischial bursitis.",
-            })
-        return questions
-
-    def _get_neuropathy_followup_questions(self, answered_ids: set) -> List[Dict[str, Any]]:
-        questions = []
-        if "ADAPTIVE_NEURO_PATTERN" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_NEURO_PATTERN",
-                "phase": "LOCALIZATION",
-                "title": "Neuropathy Pattern Assessment",
-                "action_type": "QUESTION_CHOICE",
-                "patient_question": "Is the tingling/numbness in a specific area (like one leg) or everywhere equally (both feet/hands)?",
-                "patient_question_hi": "क्या झुनझुनी/सुन्नपन एक जगह (जैसे एक पैर) में है या दोनों पैरों/हाथों में बराबर है?",
-                "operator_instruction": "Differentiate radiculopathy from peripheral neuropathy.",
-                "input_config": {
-                    "choices": [
-                        {"value": "UNILATERAL_DERMATOMAL", "label": "One side, specific nerve path"},
-                        {"value": "BILATERAL_SYMMETRIC", "label": "Both sides equally (stocking-glove)"},
-                        {"value": "VARIABLE", "label": "Variable / changes location"},
-                    ]
-                },
-            })
-        return questions
-
-    def _get_inflammatory_followup_questions(self, answered_ids: set) -> List[Dict[str, Any]]:
-        questions = []
-        if "ADAPTIVE_INFLAM_DURATION" not in answered_ids:
-            questions.append({
-                "step_id": "ADAPTIVE_INFLAM_DURATION",
-                "phase": "LOCALIZATION",
-                "title": "Swelling Duration & Pattern",
-                "action_type": "QUESTION_CHOICE",
-                "patient_question": "How long has the swelling been present, and is it getting worse?",
-                "patient_question_hi": "सूजन कब से है और क्या बढ़ रही है?",
-                "operator_instruction": "Assess inflammatory pattern and progression.",
-                "input_config": {
-                    "choices": [
-                        {"value": "ACUTE_WORSENING", "label": "Recent & getting worse"},
-                        {"value": "CHRONIC_STABLE", "label": "Long-standing, stable"},
-                        {"value": "FLUCTUATING", "label": "Comes and goes"},
-                        {"value": "POST_INJURY", "label": "Started after injury"},
-                    ]
-                },
-            })
-        return questions
+        act = dyn.get("action_type", "QUESTION_CHOICE")
+        if act == "VIDEO_MOVEMENT":
+            act = "QUESTION_CHOICE" if len(dyn.get("choices") or []) >= 2 else "QUESTION_BOOLEAN"
+        return [{
+            "step_id": f"ADAPTIVE_DYN_{len(existing_responses) + 1}",
+            "phase": "LOCALIZATION",
+            "title": dyn.get("title") or "Dynamic Clinical Follow-Up",
+            "action_type": act,
+            "patient_question": dyn["question_en"],
+            "patient_question_hi": dyn.get("question_hi"),
+            "operator_instruction": dyn.get("operator_instruction") or "Ask patient this dynamic follow-up question.",
+            "input_config": {"choices": dyn.get("choices", [])} if act == "QUESTION_CHOICE" else {},
+        }]
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the workflow state for storage and API response."""

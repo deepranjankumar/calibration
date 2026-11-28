@@ -1,7 +1,20 @@
 /**
- * Hindi Translations and Indian Voice Synthesis Engine
- * Designed for rural / village healthcare accessibility
+ * Bilingual Hindi & Indian English Voice Engine powered by Mithi v2 Flash
+ * (Oomni/mithi-v2-flash) with Indian Female Voices (Ahana, Charvi, Vaidehi, Malini, Jahnavi).
+ * Falls back cleanly to browser Web Speech API only if backend TTS is unavailable.
  */
+
+export const MITHI_FEMALE_VOICES = [
+  { id: 'ahana', label: 'Ahana (अहाना - Indian Female)' },
+  { id: 'charvi', label: 'Charvi (चार्वी - Indian Female)' },
+  { id: 'vaidehi', label: 'Vaidehi (वैदेही - Indian Female)' },
+  { id: 'malini', label: 'Malini (मालिनी - Indian Female)' },
+  { id: 'jahnavi', label: 'Jahnavi (जाह्नवी - Indian Female)' },
+] as const;
+
+export type MithiFemaleVoice = (typeof MITHI_FEMALE_VOICES)[number]['id'];
+
+const TTS_ENDPOINT = 'http://localhost:8000/api/v1/examinations/tts/speak';
 
 export const HINDI_QUESTION_DICTIONARY: Record<string, string> = {
   // --- KNEE PROTOCOL ---
@@ -22,14 +35,14 @@ export const HINDI_QUESTION_DICTIONARY: Record<string, string> = {
   "HIP_GAIT_WALK_ANALYSIS": "कृपया कैमरे की तरफ सामान्य रूप से 4 से 6 कदम चलकर आगे आएं, फिर आराम से घूमकर वापस जाएं।",
   "HIP_PALPATION": "जब कूल्हे की बाहर वाली उभरी हुई हड्डी पर सीधा दबाव दिया जाता है, तो 0 से 10 तक कितना दर्द होता है?",
 
-  // --- LUMBAR SPINE PROTOCOL (Toe-touch Bending & Sciatica) ---
+  // --- LUMBAR SPINE PROTOCOL ---
   "RED_FLAG_CAUDA_EQUINA": "क्या आपके जांघों के बीच या शौच वाली जगह पर सुन्नपन है, पेशाब-पाखाने पर से नियंत्रण छूट रहा है, या दोनों पैरों में भारी कमजोरी है?",
   "LUMBAR_LOCALIZATION": "क्या दर्द केवल कमर के निचले हिस्से में रहता है, या करंट की तरह नीचे पैर और घुटने से नीचे तक दौड़ता है?",
   "AROM_LUMBAR_FLEXION": "कृपया दोनों घुटनों को सीधा रखकर धीरे-धीरे नीचे झुकें और अपने पैर के अंगूठे को छूने की कोशिश करें, फिर धीरे से वापस सीधे खड़े हो जाएं।",
   "LUMBAR_STRAIGHT_LEG_RAISE": "जब सीधे लेटकर पैर को बिना मोड़े ऊपर उठाया जाता है, तो क्या कमर से पैर तक बिजली जैसा तेज दर्द दौड़ता है?",
   "LUMBAR_PALPATION": "जब कमर की रीढ़ की हड्डी और मांसपेशियों को दबाया जाता है, तो 0 से 10 तक कितना दर्द महसूस होता है?",
 
-  // --- CERVICAL SPINE PROTOCOL (Neck Bending & Radiation) ---
+  // --- CERVICAL SPINE PROTOCOL ---
   "RED_FLAG_CERVICAL_MYELOPATHY": "क्या आपके हाथों से चीजें छूट रही हैं, शर्ट का बटन लगाने में दिक्कत हो रही है, या चलने में संतुलन लड़खड़ा रहा है?",
   "CERVICAL_LOCALIZATION": "क्या दर्द केवल गर्दन और कंधों में रहता है, या करंट और सुन्नपन की तरह हाथ से होकर उंगलियों तक जाता है?",
   "AROM_CERVICAL_FLEXION_ROTATION": "कृपया अपनी ठुड्डी को नीचे छाती से लगाएं, फिर ऊपर छत की तरफ देखें, और फिर धीरे-धीरे दोनों तरफ गर्दन घुमाकर देखें।",
@@ -65,105 +78,199 @@ export const HINDI_QUESTION_DICTIONARY: Record<string, string> = {
   "ANKLE_PALPATION": "टखने के उस खास जोड़ या नस पर दबाने पर 0 से 10 के बीच कितना दर्द है?"
 };
 
-/**
- * Resolves the Hindi question for any given step
- */
 export function getHindiQuestion(stepId: string, backendHindiQuestion?: string | null): string {
   if (backendHindiQuestion && backendHindiQuestion.trim().length > 0) {
     return backendHindiQuestion.trim();
   }
-  return HINDI_QUESTION_DICTIONARY[stepId] || "कृपया डॉक्टर के निर्देशों का पालन करते हुए अपनी परेशानी बताएं।";
+  return HINDI_QUESTION_DICTIONARY[stepId] || '';
 }
 
-/**
- * Finds the best Indian Hindi voice available in the client browser
- */
+let activeAudioElement: HTMLAudioElement | null = null;
+let activeFetchAbort: AbortController | null = null;
+const audioBlobUrlCache = new Map<string, string>();
+
 export function findIndianHindiVoice(): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return null;
   }
-
   const voices = window.speechSynthesis.getVoices();
   if (!voices || voices.length === 0) return null;
 
-  // 1. Specific Hindi voice for India (hi-IN)
-  const hiInVoice = voices.find((v) => v.lang === 'hi-IN' || v.lang === 'hi_IN');
-  if (hiInVoice) return hiInVoice;
-
-  // 2. Any voice where language starts with 'hi'
-  const hiVoice = voices.find((v) => v.lang.toLowerCase().startsWith('hi'));
-  if (hiVoice) return hiVoice;
-
-  // 3. Known Indian Hindi voice names in Windows / Android / iOS / Chrome
-  const namedHindiVoice = voices.find((v) => {
-    const name = v.name.toLowerCase();
-    return (
-      name.includes('hindi') ||
-      name.includes('हिन्दी') ||
-      name.includes('swara') ||
-      name.includes('madhur') ||
-      name.includes('lekha') ||
-      name.includes('kalpana') ||
-      name.includes('hemant')
-    );
-  });
-  if (namedHindiVoice) return namedHindiVoice;
-
-  // 4. Fallback to Indian English (en-IN) if pure Hindi voice is not pre-installed
-  const indianEnVoice = voices.find(
-    (v) => v.lang === 'en-IN' || v.name.toLowerCase().includes('india')
+  return (
+    voices.find((v) => v.lang === 'hi-IN' || v.lang === 'hi_IN') ||
+    voices.find((v) => v.lang.toLowerCase().startsWith('hi')) ||
+    voices.find((v) => v.lang === 'en-IN' || v.name.toLowerCase().includes('india')) ||
+    null
   );
-  if (indianEnVoice) return indianEnVoice;
-
-  return null;
 }
 
-/**
- * Speaks text using an Indian Hindi voice
- * Calibrated rate and pitch for clear, comfortable village comprehension
- */
-export function speakInIndianHindi(
+function fallbackBrowserSpeech(
   text: string,
+  lang: 'hi' | 'en' | 'bilingual',
   callbacks?: {
     onStart?: () => void;
     onEnd?: () => void;
     onError?: (err: any) => void;
   }
 ): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    console.warn('[Speech] Web Speech API not supported in this browser.');
+  if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) {
+    callbacks?.onEnd?.();
     return;
   }
-
-  // Cancel any prior speech
   window.speechSynthesis.cancel();
-
   const utterance = new SpeechSynthesisUtterance(text);
   const indianVoice = findIndianHindiVoice();
-
   if (indianVoice) {
     utterance.voice = indianVoice;
-    utterance.lang = indianVoice.lang || 'hi-IN';
-  } else {
-    // Setting hi-IN signals browser to use cloud/system Hindi pack if available
-    utterance.lang = 'hi-IN';
   }
-
-  // Gentle, calm doctor cadence (slightly slower than default for village clarity)
-  utterance.rate = 0.88;
-  utterance.pitch = 1.02;
-
+  utterance.lang = lang === 'en' ? 'en-IN' : 'hi-IN';
+  utterance.rate = 0.9;
+  utterance.pitch = 1.05;
   if (callbacks?.onStart) utterance.onstart = callbacks.onStart;
   if (callbacks?.onEnd) utterance.onend = callbacks.onEnd;
   if (callbacks?.onError) utterance.onerror = callbacks.onError;
-
   window.speechSynthesis.speak(utterance);
 }
 
-/**
- * Cancels any active speech synthesis
- */
+export async function speakWithMithi(options: {
+  text?: string;
+  textHi?: string;
+  lang: 'hi' | 'en' | 'bilingual';
+  voice?: MithiFemaleVoice;
+  onStart?: () => void;
+  onEnd?: () => void;
+  onError?: (err: any) => void;
+}): Promise<void> {
+  const { text = '', textHi = '', lang, voice = 'ahana', onStart, onEnd, onError } = options;
+
+  stopSpeaking();
+
+  const cleanEn = text.trim();
+  const cleanHi = textHi.trim();
+  if ((lang === 'hi' && !cleanHi && !cleanEn) || (lang === 'en' && !cleanEn) || (!cleanEn && !cleanHi)) {
+    onEnd?.();
+    return;
+  }
+
+  const cacheKey = `${lang}|${voice}|${cleanEn}|${cleanHi}`;
+  try {
+    onStart?.();
+    let audioUrl = audioBlobUrlCache.get(cacheKey);
+    if (!audioUrl) {
+      const controller = new AbortController();
+      activeFetchAbort = controller;
+      const resp = await fetch(TTS_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: cleanEn || undefined,
+          text_hi: cleanHi || (lang === 'hi' ? cleanEn : undefined),
+          lang,
+          voice,
+        }),
+        signal: controller.signal,
+      });
+      activeFetchAbort = null;
+      if (!resp.ok) {
+        throw new Error(`Mithi TTS HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      audioUrl = URL.createObjectURL(blob);
+      audioBlobUrlCache.set(cacheKey, audioUrl);
+    }
+
+    const audio = new Audio(audioUrl);
+    activeAudioElement = audio;
+    audio.onended = () => {
+      if (activeAudioElement === audio) activeAudioElement = null;
+      onEnd?.();
+    };
+    audio.onerror = (err) => {
+      if (activeAudioElement === audio) activeAudioElement = null;
+      onError?.(err);
+    };
+    await audio.play();
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      onEnd?.();
+      return;
+    }
+    console.warn('[Mithi TTS] Falling back to browser speech:', err);
+    const fallbackText =
+      lang === 'bilingual'
+        ? [cleanHi, cleanEn].filter(Boolean).join('. ')
+        : lang === 'hi'
+        ? cleanHi || cleanEn
+        : cleanEn;
+    fallbackBrowserSpeech(fallbackText, lang, { onStart, onEnd, onError });
+  }
+}
+
+export function speakInIndianHindi(
+  text: string,
+  callbacks?: {
+    onStart?: () => void;
+    onEnd?: () => void;
+    onError?: (err: any) => void;
+  },
+  voice: MithiFemaleVoice = 'ahana'
+): void {
+  void speakWithMithi({
+    textHi: text,
+    lang: 'hi',
+    voice,
+    ...callbacks,
+  });
+}
+
+export function speakInIndianEnglish(
+  text: string,
+  callbacks?: {
+    onStart?: () => void;
+    onEnd?: () => void;
+    onError?: (err: any) => void;
+  },
+  voice: MithiFemaleVoice = 'ahana'
+): void {
+  void speakWithMithi({
+    text,
+    lang: 'en',
+    voice,
+    ...callbacks,
+  });
+}
+
+export function speakBilingual(
+  textEn: string,
+  textHi: string,
+  callbacks?: {
+    onStart?: () => void;
+    onEnd?: () => void;
+    onError?: (err: any) => void;
+  },
+  voice: MithiFemaleVoice = 'ahana'
+): void {
+  void speakWithMithi({
+    text: textEn,
+    textHi,
+    lang: 'bilingual',
+    voice,
+    ...callbacks,
+  });
+}
+
 export function stopSpeaking(): void {
+  if (activeFetchAbort) {
+    activeFetchAbort.abort();
+    activeFetchAbort = null;
+  }
+  if (activeAudioElement) {
+    try {
+      activeAudioElement.pause();
+      activeAudioElement.currentTime = 0;
+    } catch (_) {}
+    activeAudioElement = null;
+  }
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     window.speechSynthesis.cancel();
   }

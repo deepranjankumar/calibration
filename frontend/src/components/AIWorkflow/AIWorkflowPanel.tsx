@@ -40,9 +40,12 @@ import {
 } from 'lucide-react';
 import {
   getHindiQuestion,
+  speakWithMithi,
   speakInIndianHindi,
-  findIndianHindiVoice,
+  speakInIndianEnglish,
   stopSpeaking,
+  MITHI_FEMALE_VOICES,
+  type MithiFemaleVoice,
 } from '../../utils/hindiTranslations';
 import {
   startPatientVoiceRecognition,
@@ -100,7 +103,11 @@ interface AIWorkflowPanelProps {
   painPathAnalysis?: PainPathAnalysis | null;
   onClearPoint?: () => void;
   onClearPoints?: () => void;
-  onValidateMeasurement?: (decision: 'ACCEPT' | 'REJECT' | 'UNCERTAIN', reason: string) => Promise<void>;
+  onValidateMeasurement?: (
+    decision: 'ACCEPT' | 'CORRECT' | 'REJECT' | 'UNCERTAIN',
+    reason: string,
+    corrections?: Record<string, any>
+  ) => Promise<void>;
   onEvaluateAssessment?: (forceDecision?: 'RELIABLE' | 'CONFLICTING' | 'UNSAFE') => Promise<void>;
   onPractitionerVerify?: (payload: {
     clinician_name: string;
@@ -110,6 +117,8 @@ interface AIWorkflowPanelProps {
     approved: boolean;
   }) => Promise<void>;
   onScheduleFollowUp?: (days: number, notes: string) => Promise<void>;
+  languageMode?: 'hi' | 'en';
+  onChangeLanguageMode?: (mode: 'hi' | 'en') => void;
 }
 
 export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
@@ -138,6 +147,8 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
   onEvaluateAssessment,
   onPractitionerVerify,
   onScheduleFollowUp,
+  languageMode: controlledLanguageMode,
+  onChangeLanguageMode,
 }) => {
   // Pre-exam form state
   const [patientId, setPatientId] = useState('PT-4821');
@@ -155,11 +166,18 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
   const [useSyntheticDemo, setUseSyntheticDemo] = useState<boolean>(false);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
 
-  // Hindi & Indian Voice State (Defaults to Hindi for village accessibility)
-  const [languageMode, setLanguageMode] = useState<'hi' | 'en'>('hi');
+  // Single-Language Mode (Hindi OR English) & Mithi v2 Flash Indian Female Voice State
+  const [internalLanguageMode, setInternalLanguageMode] = useState<'hi' | 'en'>('hi');
+  const languageMode = controlledLanguageMode ?? internalLanguageMode;
+  const setLanguageMode = (mode: 'hi' | 'en') => {
+    setInternalLanguageMode(mode);
+    onChangeLanguageMode?.(mode);
+  };
+  const [mithiVoice, setMithiVoice] = useState<MithiFemaleVoice>('ahana');
   const [autoSpeakEnabled, setAutoSpeakEnabled] = useState<boolean>(true);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
-  const [detectedVoiceLabel, setDetectedVoiceLabel] = useState<string>('भारतीय हिंदी आवाज़');
+  const selectedVoiceObj = MITHI_FEMALE_VOICES.find((v) => v.id === mithiVoice) || MITHI_FEMALE_VOICES[0];
+  const detectedVoiceLabel = `Mithi v2 Flash • ${selectedVoiceObj.id.charAt(0).toUpperCase() + selectedVoiceObj.id.slice(1)}`;
 
   // Patient Speech-to-Text & Live Editable Transcript State
   const [isListeningPatient, setIsListeningPatient] = useState<boolean>(false);
@@ -417,7 +435,7 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
     setIsSpeaking(false);
     setAutoDetectedPill(null);
 
-    const langCode = languageMode === 'hi' ? 'hi-IN' : 'en-IN';
+    const langCode = languageMode === 'en' ? 'en-IN' : 'hi-IN';
     const session = startPatientVoiceRecognition({
       lang: langCode,
       onStart: () => {
@@ -460,20 +478,8 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
     setAutoDetectedPill(null);
   };
 
-  // Update detected Indian voice label
+  // Cleanup active speech on unmount
   React.useEffect(() => {
-    const updateVoiceLabel = () => {
-      const v = findIndianHindiVoice();
-      if (v) {
-        setDetectedVoiceLabel(v.name.includes('(') ? v.name.split('(')[0].trim() : v.name);
-      } else {
-        setDetectedVoiceLabel('Indian Hindi Voice (hi-IN)');
-      }
-    };
-    updateVoiceLabel();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.onvoiceschanged = updateVoiceLabel;
-    }
     return () => {
       stopSpeaking();
     };
@@ -483,26 +489,24 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
     if (!currentStep) return;
     const targetMode = mode || languageMode;
     const hindiText = getHindiQuestion(currentStep.step_id, currentStep.patient_question_hi);
-    const englishText = currentStep.patient_question || hindiText;
+    const englishText = currentStep.patient_question || '';
+
+    const callbacks = {
+      onStart: () => setIsSpeaking(true),
+      onEnd: () => setIsSpeaking(false),
+      onError: () => setIsSpeaking(false),
+    };
 
     if (targetMode === 'hi') {
-      setIsSpeaking(true);
-      speakInIndianHindi(hindiText, {
-        onStart: () => setIsSpeaking(true),
-        onEnd: () => setIsSpeaking(false),
-        onError: () => setIsSpeaking(false),
+      void speakWithMithi({
+        text: englishText,
+        textHi: hindiText || englishText,
+        lang: 'hi',
+        voice: mithiVoice,
+        ...callbacks,
       });
     } else {
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(englishText);
-        utterance.rate = 0.92;
-        utterance.pitch = 1.0;
-        utterance.onstart = () => setIsSpeaking(true);
-        utterance.onend = () => setIsSpeaking(false);
-        utterance.onerror = () => setIsSpeaking(false);
-        window.speechSynthesis.speak(utterance);
-      }
+      void speakInIndianEnglish(englishText || hindiText, callbacks, mithiVoice);
     }
   };
 
@@ -511,29 +515,33 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
     setIsSpeaking(false);
   };
 
-  const playCustomHindiAudio = (text: string) => {
+  const playCustomHindiAudio = (textHi: string, textEn?: string) => {
     if (isSpeaking) {
       stopSpeaking();
       setIsSpeaking(false);
       return;
     }
-    setIsSpeaking(true);
-    speakInIndianHindi(text, {
+    const callbacks = {
       onStart: () => setIsSpeaking(true),
       onEnd: () => setIsSpeaking(false),
       onError: () => setIsSpeaking(false),
-    });
+    };
+    if (languageMode === 'en' && textEn) {
+      void speakInIndianEnglish(textEn, callbacks, mithiVoice);
+    } else {
+      void speakInIndianHindi(textHi || textEn || '', callbacks, mithiVoice);
+    }
   };
 
-  // Auto-speak question in Hindi when moving to next step
+  // Auto-speak question using Mithi v2 Flash Indian female voice when moving to next step
   React.useEffect(() => {
     if (currentStep?.patient_question && autoSpeakEnabled) {
       const timer = setTimeout(() => {
         playQuestionAudio(languageMode);
-      }, 500);
+      }, 400);
       return () => clearTimeout(timer);
     }
-  }, [currentStep?.step_id, autoSpeakEnabled, languageMode]);
+  }, [currentStep?.step_id, autoSpeakEnabled, languageMode, mithiVoice]);
 
   const consultationHistory = examination
     ? getConsultationHistorySummary(examination)
@@ -560,9 +568,9 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
           </div>
         </div>
 
-        {/* --- Language & Indian Voice Audio Controls --- */}
-        <div className="flex items-center gap-2.5">
-          {/* Language Toggle: Hindi vs English */}
+        {/* --- Language Mode (Hindi OR English) & Mithi v2 Flash Indian Female Voice Controls --- */}
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          {/* Language Toggle: Hindi OR English */}
           <div className="flex items-center bg-slate-900 border border-slate-700/80 rounded-xl p-1 shadow-inner">
             <button
               type="button"
@@ -570,12 +578,12 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                 setLanguageMode('hi');
                 playQuestionAudio('hi');
               }}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                 languageMode === 'hi'
                   ? 'bg-amber-500/25 text-amber-300 border border-amber-500/60 shadow-sm'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="गाँव के मरीजों के लिए भारतीय हिंदी आवाज़ (Indian Hindi Voice for Village Patients)"
+              title="केवल हिंदी (Mithi v2 Flash Hindi)"
             >
               <span>🇮🇳</span>
               <span>हिंदी</span>
@@ -586,17 +594,30 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                 setLanguageMode('en');
                 playQuestionAudio('en');
               }}
-              className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-semibold transition-all ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
                 languageMode === 'en'
                   ? 'bg-cyan-500/25 text-cyan-300 border border-cyan-500/60 shadow-sm'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="English Medical Phrasing"
+              title="English Only (Mithi v2 Flash Indian English)"
             >
-              <span>🇬🇧</span>
               <span>EN</span>
             </button>
           </div>
+
+          {/* Indian Female Voice Selector (Mithi v2 Flash) */}
+          <select
+            value={mithiVoice}
+            onChange={(e) => setMithiVoice(e.target.value as MithiFemaleVoice)}
+            className="bg-slate-900 border border-slate-700 rounded-xl px-2 py-1 text-[11px] text-amber-200 font-semibold cursor-pointer"
+            title="Mithi v2 Flash Indian Female Voice"
+          >
+            {MITHI_FEMALE_VOICES.map((v) => (
+              <option key={v.id} value={v.id}>
+                👩 {v.id.charAt(0).toUpperCase() + v.id.slice(1)}
+              </option>
+            ))}
+          </select>
 
           {/* Auto-Voice Announcement Toggle */}
           <button
@@ -881,11 +902,10 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                         </span>
                       </div>
                       <h3 className="text-sm font-bold text-white mt-0.5">
-                        {painPathAnalysis.pattern_title_en}
+                        {languageMode === 'hi'
+                          ? (painPathAnalysis.pattern_title_hi || painPathAnalysis.pattern_title_en)
+                          : painPathAnalysis.pattern_title_en}
                       </h3>
-                      <div className="text-[11px] text-amber-200 font-hindi">
-                        {painPathAnalysis.pattern_title_hi}
-                      </div>
                     </div>
                   </div>
                   {onClearPoints && (
@@ -907,13 +927,10 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                     Radiation Summary & Biomechanics
                   </div>
                   <div className="text-slate-200 font-medium leading-relaxed">
-                    {painPathAnalysis.path_summary_en}
+                    {languageMode === 'hi'
+                      ? (painPathAnalysis.path_summary_hi || painPathAnalysis.path_summary_en)
+                      : painPathAnalysis.path_summary_en}
                   </div>
-                  {painPathAnalysis.path_summary_hi && (
-                    <div className="text-[11px] text-slate-400 font-hindi border-t border-slate-800 pt-1 mt-1 leading-relaxed">
-                      {painPathAnalysis.path_summary_hi}
-                    </div>
-                  )}
                 </div>
 
                 {/* Suspected Diagnoses */}
@@ -960,19 +977,19 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                   <div className="space-y-1.5 text-[11px] text-slate-300">
                     <div className="flex items-center gap-2">
                       <span className="text-cyan-400 font-bold">1. 👨‍⚕️</span>
-                      <span><strong>Doctor Consultation:</strong> Compassionate verbal dialogue (Hindi/English) asking onset & radiation sensations.</span>
+                      <span><strong>Dynamic Consultation:</strong> AI-generated questions tailored to the marked 3D point(s) and your answers.</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-red-400 font-bold">2. 🛡️</span>
-                      <span><strong>Safety Stop Screen:</strong> Red flags & Cauda Equina / Myelopathy ruling out.</span>
+                      <span><strong>Dynamic Safety Screen:</strong> Region-specific red-flag screening for {painPathAnalysis.primary_region.replace(/_/g, ' ')}.</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-amber-400 font-bold">3. 🏃</span>
-                      <span><strong>Real Physical Movement:</strong> MediaPipe live camera kinematics tracking flexion & range of motion.</span>
+                      <span><strong>Real Physical Movement:</strong> MediaPipe live camera kinematics tracking joint range of motion.</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-emerald-400 font-bold">4. 🩺</span>
-                      <span><strong>Provocative Tests & Rx:</strong> Straight Leg Raise, Palpation, and Complete Doctor Prescription.</span>
+                      <span><strong>Targeted Tests & Rx:</strong> Dynamic follow-ups, focal palpation, and structured prescription.</span>
                     </div>
                   </div>
                 </div>
@@ -997,7 +1014,7 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                   className="w-full py-3.5 bg-gradient-to-r from-emerald-600 via-cyan-600 to-blue-600 hover:from-emerald-500 hover:via-cyan-500 hover:to-blue-500 text-white font-extrabold text-xs rounded-xl shadow-xl shadow-cyan-950 flex items-center justify-center gap-2.5 transition-all cursor-pointer transform hover:scale-[1.01]"
                 >
                   <span className="text-base">🩺</span>
-                  <span>Start AI Doctor Examination (डॉक्टर जांच शुरू करें) →</span>
+                  <span>{languageMode === 'hi' ? 'डॉक्टर जांच शुरू करें →' : 'Start AI Doctor Examination →'}</span>
                 </button>
               </div>
             )}
@@ -1033,13 +1050,15 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                 </div>
 
                 {/* Structure and Tissue */}
-                <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800 text-xs space-y-0.5">
-                  <div className="text-[10px] text-cyan-400 font-mono uppercase font-bold">Identified Tissue & Innervation</div>
-                  <div className="text-white font-semibold">{pointAnalysis.anatomical_structures.primary_muscle}</div>
-                  <div className="text-[11px] text-slate-400">
-                    {pointAnalysis.anatomical_structures.innervation} • {pointAnalysis.anatomical_structures.functional_role}
+                {pointAnalysis.anatomical_structures && (
+                  <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800 text-xs space-y-0.5">
+                    <div className="text-[10px] text-cyan-400 font-mono uppercase font-bold">Identified Tissue & Innervation</div>
+                    <div className="text-white font-semibold">{pointAnalysis.anatomical_structures.primary_muscle}</div>
+                    <div className="text-[11px] text-slate-400">
+                      {pointAnalysis.anatomical_structures.innervation} • {pointAnalysis.anatomical_structures.functional_role}
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {/* Differential Diagnosis & Clinical Pearl */}
                 {(() => {
@@ -1080,6 +1099,7 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                 })()}
 
                 {/* Red Flag Screen */}
+                {pointAnalysis.clinical_decisions?.red_flags?.question_en && (
                 <div className="bg-red-950/70 border border-red-500/60 rounded-xl p-2.5 text-xs space-y-1.5">
                   <div className="flex items-center justify-between">
                     <div className="text-[10px] font-bold text-red-300 uppercase font-mono flex items-center gap-1">
@@ -1088,26 +1108,27 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => playCustomHindiAudio(pointAnalysis.clinical_decisions.red_flags.question_hi || pointAnalysis.clinical_decisions.red_flags.question_en)}
+                      onClick={() => playCustomHindiAudio(
+                        pointAnalysis.clinical_decisions!.red_flags!.question_hi || pointAnalysis.clinical_decisions!.red_flags!.question_en,
+                        pointAnalysis.clinical_decisions!.red_flags!.question_en
+                      )}
                       className="p-1 bg-red-900/80 hover:bg-red-800 text-red-200 rounded text-[10px] flex items-center gap-1 transition-colors cursor-pointer"
-                      title="आवाज़ सुनें (Listen in Hindi)"
+                      title="Listen with Mithi v2 Flash"
                     >
                       <Volume2 className="w-3 h-3 text-red-300" />
-                      <span>हिंदी सुनें</span>
+                      <span>{languageMode === 'hi' ? 'सुनें' : 'Listen'}</span>
                     </button>
                   </div>
                   <div className="text-white font-medium text-[11px] leading-snug">
-                    "{pointAnalysis.clinical_decisions.red_flags.question_en}"
+                    "{languageMode === 'hi'
+                      ? (pointAnalysis.clinical_decisions.red_flags.question_hi || pointAnalysis.clinical_decisions.red_flags.question_en)
+                      : pointAnalysis.clinical_decisions.red_flags.question_en}"
                   </div>
-                  {pointAnalysis.clinical_decisions.red_flags.question_hi && (
-                    <div className="text-[11px] text-red-200/90 font-hindi border-t border-red-800/60 pt-1 leading-snug">
-                      "{pointAnalysis.clinical_decisions.red_flags.question_hi}"
-                    </div>
-                  )}
                 </div>
+                )}
 
                 {/* Diagnostic Interview Questions */}
-                {pointAnalysis.clinical_decisions.diagnostic_questions && pointAnalysis.clinical_decisions.diagnostic_questions.length > 0 && (
+                {pointAnalysis.clinical_decisions?.diagnostic_questions && pointAnalysis.clinical_decisions.diagnostic_questions.length > 0 && (
                   <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800 text-xs space-y-1.5">
                     <div className="text-[10px] text-cyan-400 font-mono uppercase font-bold flex items-center gap-1">
                       <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />
@@ -1116,10 +1137,9 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                     <div className="space-y-1.5">
                       {pointAnalysis.clinical_decisions.diagnostic_questions.map((q, i) => (
                         <div key={i} className="border-l-2 border-cyan-500/40 pl-2 space-y-0.5">
-                          <div className="text-[11px] text-slate-200 font-medium">{q.prompt_en}</div>
-                          {q.prompt_hi && (
-                            <div className="text-[10px] text-slate-400 font-hindi">{q.prompt_hi}</div>
-                          )}
+                          <div className="text-[11px] text-slate-200 font-medium">
+                            {languageMode === 'hi' ? (q.prompt_hi || q.prompt_en) : q.prompt_en}
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1127,54 +1147,60 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                 )}
 
                 {/* Recommended Tests */}
-                <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800 text-xs space-y-1.5">
-                  <div className="text-[10px] text-amber-400 font-mono uppercase font-bold flex items-center gap-1">
-                    <Activity className="w-3.5 h-3.5 text-amber-400" />
-                    Recommended Physical Tests to Perform:
-                  </div>
-                  <div className="space-y-1">
-                    {pointAnalysis.clinical_decisions.recommended_tests.map((t, i) => (
-                      <div key={i} className="text-[11px] bg-slate-900/80 p-1.5 rounded-lg border border-slate-800 flex items-start gap-1.5">
-                        <span className="text-cyan-400 font-bold">•</span>
-                        <div>
-                          <span className="text-white font-semibold">{t.title}</span>
-                          <p className="text-[10px] text-slate-400 leading-tight mt-0.5">{t.instruction_en}</p>
+                {pointAnalysis.clinical_decisions?.recommended_tests && pointAnalysis.clinical_decisions.recommended_tests.length > 0 && (
+                  <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800 text-xs space-y-1.5">
+                    <div className="text-[10px] text-amber-400 font-mono uppercase font-bold flex items-center gap-1">
+                      <Activity className="w-3.5 h-3.5 text-amber-400" />
+                      Recommended Physical Tests to Perform:
+                    </div>
+                    <div className="space-y-1">
+                      {pointAnalysis.clinical_decisions.recommended_tests.map((t, i) => (
+                        <div key={i} className="text-[11px] bg-slate-900/80 p-1.5 rounded-lg border border-slate-800 flex items-start gap-1.5">
+                          <span className="text-cyan-400 font-bold">•</span>
+                          <div>
+                            <span className="text-white font-semibold">{t.title}</span>
+                            <p className="text-[10px] text-slate-400 leading-tight mt-0.5">
+                              {languageMode === 'hi' ? (t.instruction_hi || t.instruction_en) : t.instruction_en}
+                            </p>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      ))}
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {/* Targeted Treatment Plan */}
-                <div className="bg-emerald-950/50 p-2.5 rounded-xl border border-emerald-500/40 text-xs space-y-1.5">
-                  <div className="text-[10px] text-emerald-300 font-mono uppercase font-bold flex items-center gap-1">
-                    <CheckCircle className="w-3.5 h-3.5 text-emerald-400" />
-                    Tailored Treatment & Rehabilitation Protocol:
-                  </div>
-                  <div className="text-[11px] space-y-1 text-slate-200">
-                    <div>
-                      <span className="text-emerald-300 font-semibold">Phase 1 (Immediate Care):</span>{' '}
-                      {pointAnalysis.clinical_decisions.treatment_plan.phase1_acute}
+                {pointAnalysis.clinical_decisions?.treatment_plan && (
+                  <div className="bg-emerald-950/50 p-2.5 rounded-xl border border-emerald-500/40 text-xs space-y-1.5">
+                    <div className="text-[10px] text-emerald-300 font-mono uppercase font-bold flex items-center gap-1">
+                      <CheckCircle className="w-3.5 h-3.5 text-emerald-400" />
+                      Tailored Treatment & Rehabilitation Protocol:
                     </div>
-                    <div>
-                      <span className="text-emerald-300 font-semibold">Phase 2 (Rehab Exercises):</span>{' '}
-                      {Array.isArray(pointAnalysis.clinical_decisions.treatment_plan.phase2_rehab)
-                        ? pointAnalysis.clinical_decisions.treatment_plan.phase2_rehab.join(' • ')
-                        : pointAnalysis.clinical_decisions.treatment_plan.phase2_rehab}
-                    </div>
-                    {pointAnalysis.clinical_decisions.treatment_plan.phase3_medical && (
+                    <div className="text-[11px] space-y-1 text-slate-200">
                       <div>
-                        <span className="text-emerald-300 font-semibold">Phase 3 (Medical Guidance):</span>{' '}
-                        {pointAnalysis.clinical_decisions.treatment_plan.phase3_medical}
+                        <span className="text-emerald-300 font-semibold">Phase 1 (Immediate Care):</span>{' '}
+                        {pointAnalysis.clinical_decisions.treatment_plan.phase1_acute}
                       </div>
-                    )}
-                    {pointAnalysis.clinical_decisions.treatment_plan.recovery_timeline && (
-                      <div className="text-[10px] text-emerald-400 font-mono">
-                        Expected Recovery Window: {pointAnalysis.clinical_decisions.treatment_plan.recovery_timeline}
+                      <div>
+                        <span className="text-emerald-300 font-semibold">Phase 2 (Rehab Exercises):</span>{' '}
+                        {Array.isArray(pointAnalysis.clinical_decisions.treatment_plan.phase2_rehab)
+                          ? pointAnalysis.clinical_decisions.treatment_plan.phase2_rehab.join(' • ')
+                          : pointAnalysis.clinical_decisions.treatment_plan.phase2_rehab}
                       </div>
-                    )}
+                      {pointAnalysis.clinical_decisions.treatment_plan.phase3_medical && (
+                        <div>
+                          <span className="text-emerald-300 font-semibold">Phase 3 (Medical Guidance):</span>{' '}
+                          {pointAnalysis.clinical_decisions.treatment_plan.phase3_medical}
+                        </div>
+                      )}
+                      {pointAnalysis.clinical_decisions.treatment_plan.recovery_timeline && (
+                        <div className="text-[10px] text-emerald-400 font-mono">
+                          Expected Recovery Window: {pointAnalysis.clinical_decisions.treatment_plan.recovery_timeline}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {/* Direct Launch Button for this Point */}
                 <button
@@ -1642,13 +1668,15 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                     </div>
                     <div>
                       <div className="text-xs font-bold text-white flex items-center gap-2">
-                        <span>AI क्लिनिकल मेमोरी व पूर्व ज्ञान</span>
+                        <span>{languageMode === 'hi' ? 'AI क्लिनिकल मेमोरी व पूर्व ज्ञान' : 'AI Clinical Memory & History'}</span>
                         <span className="text-[10px] bg-indigo-950 text-indigo-300 border border-indigo-800/80 px-2 py-0.5 rounded-full font-mono">
                           {consultationHistory.completedStepsCount} / {consultationHistory.totalStepsCount} Steps Logged
                         </span>
                       </div>
                       <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
-                        {languageMode === 'hi' ? consultationHistory.contextSummaryHi : consultationHistory.contextSummaryEn}
+                        {languageMode === 'hi'
+                          ? consultationHistory.contextSummaryHi
+                          : consultationHistory.contextSummaryEn}
                       </p>
                     </div>
                   </div>
@@ -1817,79 +1845,80 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                   <div className="bg-blue-950/40 border border-blue-600/30 rounded-lg p-3">
                     <div className="text-[11px] font-bold text-blue-400 uppercase tracking-wide mb-1 flex items-center gap-1">
                       <ShieldAlert className="w-3.5 h-3.5" />
-                      AI Directive for Operator:
+                      AI Directive for Operator (ऑपरेटर निर्देश):
                     </div>
                     <p className="text-xs text-blue-200/90 leading-relaxed">
                       {currentStep.operator_instruction}
                     </p>
                   </div>
 
-                  {/* Patient Question (Verbatim dialogue with Indian Hindi Voice) */}
+                  {/* Patient Question (Hindi OR English with Mithi v2 Flash Indian Female Voice) */}
                   {currentStep.patient_question && (
                     <div className="bg-slate-900/95 border-2 border-amber-500/40 rounded-xl p-3.5 shadow-lg space-y-2.5">
-                      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2 flex-wrap">
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] font-bold text-amber-400 uppercase tracking-wide flex items-center gap-1.5">
                             <span className="inline-block w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-                            {languageMode === 'hi' ? 'मरीज से सीधे पूछें (गाँव / सरल हिंदी):' : 'Ask Patient Verbatim:'}
+                            {languageMode === 'hi' ? 'मरीज से पूछें:' : 'Ask Patient:'}
                           </span>
                           <span className="text-[10px] bg-amber-950/80 text-amber-300 border border-amber-800/80 px-2 py-0.5 rounded-full font-mono flex items-center gap-1">
                             <span>🇮🇳</span> {detectedVoiceLabel}
                           </span>
                         </div>
 
-                        {/* Audio Controls */}
+                        {/* Mithi v2 Flash Audio Control (Active Language: Hindi OR English) */}
                         <div className="flex items-center gap-1.5">
                           {isSpeaking ? (
                             <button
                               type="button"
                               onClick={handleStopAudio}
-                              className="flex items-center gap-1.5 px-3 py-1 bg-red-950 hover:bg-red-900 text-red-300 border border-red-700/80 rounded-lg text-xs font-semibold shadow transition-all animate-pulse"
-                              title="आवाज़ रोकें (Stop Speaking)"
+                              className="flex items-center gap-1.5 px-3 py-1 bg-red-950 hover:bg-red-900 text-red-300 border border-red-700/80 rounded-lg text-xs font-semibold shadow transition-all animate-pulse cursor-pointer"
+                              title={languageMode === 'hi' ? 'आवाज़ रोकें' : 'Stop Speaking'}
                             >
                               <VolumeX className="w-3.5 h-3.5 text-red-400" />
-                              <span>रोकें</span>
+                              <span>{languageMode === 'hi' ? 'रोकें' : 'Stop'}</span>
                             </button>
                           ) : (
                             <button
                               type="button"
-                              onClick={() => playQuestionAudio('hi')}
-                              className="flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white border border-amber-400/50 rounded-lg text-xs font-bold shadow-md transition-all active:scale-95"
-                              title="भारतीय हिंदी आवाज़ में बोलकर सुनाएं"
+                              onClick={() => playQuestionAudio(languageMode)}
+                              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-bold shadow-md transition-all active:scale-95 cursor-pointer ${
+                                languageMode === 'hi'
+                                  ? 'bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white border border-amber-400/50'
+                                  : 'bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white border border-cyan-400/50'
+                              }`}
+                              title="Listen in Mithi v2 Flash Indian Female Voice"
                             >
                               <Volume2 className="w-3.5 h-3.5" />
-                              <span>🔊 हिंदी बोलें</span>
+                              <span>{languageMode === 'hi' ? '🇮🇳 हिंदी में सुनें' : '🔊 Listen (EN)'}</span>
                             </button>
                           )}
-
-                          <button
-                            type="button"
-                            onClick={() => playQuestionAudio('en')}
-                            className="p-1 px-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 text-xs font-semibold transition-colors"
-                            title="English Voice Readout"
-                          >
-                            EN
-                          </button>
                         </div>
                       </div>
 
-                      {/* Primary Hindi Text */}
-                      <blockquote className="text-sm font-medium text-amber-200 border-l-4 border-amber-400 pl-3 py-1.5 leading-relaxed bg-amber-950/20 rounded-r-lg">
-                        "{getHindiQuestion(currentStep.step_id, currentStep.patient_question_hi)}"
-                      </blockquote>
-
-                      {/* English subtitle for operator reference */}
-                      <div className="text-[11px] text-slate-400 italic pl-3 border-l-2 border-slate-700/60 flex items-center gap-1.5">
-                        <span className="text-[10px] text-slate-500 uppercase not-italic font-mono">EN:</span>
-                        "{currentStep.patient_question}"
-                      </div>
+                      {/* Display Question strictly in the selected language (Hindi OR English) */}
+                      {(() => {
+                        const hindiText = getHindiQuestion(currentStep.step_id, currentStep.patient_question_hi);
+                        if (languageMode === 'hi') {
+                          return (
+                            <blockquote className="text-sm font-medium text-amber-200 border-l-4 border-amber-400 pl-3 py-1.5 leading-relaxed bg-amber-950/20 rounded-r-lg">
+                              "{hindiText || currentStep.patient_question}"
+                            </blockquote>
+                          );
+                        }
+                        return (
+                          <div className="text-[13px] font-medium text-slate-100 pl-3 py-1.5 border-l-4 border-cyan-500/70 bg-cyan-950/20 rounded-r-lg">
+                            "{currentStep.patient_question}"
+                          </div>
+                        );
+                      })()}
 
                       {/* --- Patient Voice Answer & Real-time Editable Transcript --- */}
                       <div className="bg-slate-950/95 border border-cyan-500/30 rounded-xl p-3 space-y-2 mt-3 pt-3 border-t border-slate-800">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
                             <Mic className="w-3.5 h-3.5 text-cyan-400" />
-                            <span>मरीज की आवाज़ सुनें (Patient Voice Answer):</span>
+                            <span>{languageMode === 'hi' ? 'मरीज की आवाज़ सुनें' : 'Patient Voice Answer'}</span>
                           </span>
 
                           <div className="flex items-center gap-2">
@@ -1985,7 +2014,7 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                 {/* 2. Operator Response Controls */}
                 <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-4 space-y-4">
                   <div className="text-xs font-bold text-slate-300 uppercase tracking-wider">
-                    Operator Input Response:
+                    {languageMode === 'hi' ? 'मरीज का उत्तर चुनें:' : 'Operator Input Response:'}
                   </div>
 
                   {/* Case A: QUESTION_BOOLEAN */}
@@ -1994,32 +2023,32 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => setBooleanResponse(false)}
-                        className={`p-3 rounded-xl border text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 ${
+                        className={`p-3 rounded-xl border text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${
                           booleanResponse === false
                             ? 'bg-emerald-950 border-emerald-500 text-emerald-200 shadow-lg'
                             : 'bg-slate-900 border-slate-700 text-slate-400 hover:border-slate-600'
                         }`}
                       >
                         <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                        NO / NEGATIVE
+                        <span>{languageMode === 'hi' ? 'नहीं / सामान्य' : 'NO / NEGATIVE'}</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setBooleanResponse(true)}
-                        className={`p-3 rounded-xl border text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 ${
+                        className={`p-3 rounded-xl border text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${
                           booleanResponse === true
                             ? 'bg-red-950 border-red-500 text-red-200 shadow-lg'
                             : 'bg-slate-900 border-slate-700 text-slate-400 hover:border-slate-600'
                         }`}
                       >
                         <AlertTriangle className="w-4 h-4 text-red-400" />
-                        YES / POSITIVE
+                        <span>{languageMode === 'hi' ? 'हाँ / सकारात्मक' : 'YES / POSITIVE'}</span>
                       </button>
                     </div>
                   )}
 
-                  {/* Case B: QUESTION_CHOICE */}
+                  {/* Case B: QUESTION_CHOICE (Hindi OR English) */}
                   {currentStep.action_type === 'QUESTION_CHOICE' && currentStep.input_config?.choices && (
                     <div className="space-y-2">
                       {currentStep.input_config.choices.map((choice) => (
@@ -2027,13 +2056,15 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                           key={choice.value}
                           type="button"
                           onClick={() => setSelectedChoice(choice.value)}
-                          className={`w-full text-left p-3 rounded-lg border text-xs transition-all ${
+                          className={`w-full text-left p-3 rounded-lg border text-xs transition-all cursor-pointer ${
                             selectedChoice === choice.value
                               ? 'bg-cyan-950/80 border-cyan-400 text-cyan-200 shadow-md'
                               : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
                           }`}
                         >
-                          <div className="font-semibold">{choice.label}</div>
+                          <div className="font-semibold">
+                            {languageMode === 'hi' ? (choice.label_hi || choice.label) : choice.label}
+                          </div>
                           {choice.zone && (
                             <div className="text-[10px] text-cyan-400/80 font-mono mt-0.5">
                               Mesh Zone: {choice.zone}
@@ -2314,9 +2345,9 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                       />
 
                       <div className="flex justify-between text-[10px] text-slate-500 font-mono">
-                        <span>0 (No Pain)</span>
-                        <span>5 (Moderate)</span>
-                        <span>10 (Worst Possible)</span>
+                        <span>0 (No Pain / कोई दर्द नहीं)</span>
+                        <span>5 (Moderate / मध्यम)</span>
+                        <span>10 (Worst / असहनीय)</span>
                       </div>
                     </div>
                   )}
@@ -2331,13 +2362,13 @@ export const AIWorkflowPanel: React.FC<AIWorkflowPanelProps> = ({
                       <>
                         <RotateCw className="w-4 h-4 animate-spin" />
                         {currentStep.action_type === 'VIDEO_MOVEMENT'
-                          ? 'Computer Vision Analyzing Kinematics...'
-                          : 'Submitting Response to AI Controller...'}
+                          ? 'Analyzing Kinematics (वीडियो विश्लेषण जारी)...'
+                          : 'Submitting Response (उत्तर भेजा जा रहा है)...'}
                       </>
                     ) : (
                       <>
                         <Send className="w-4 h-4" />
-                        Send Submission to AI Controller
+                        Send Submission to AI (आगे बढ़ें / भेजें)
                       </>
                     )}
                   </button>

@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { BodyMeshViewer } from './components/ThreeBodyMesh/BodyMeshViewer';
 import { AIWorkflowPanel } from './components/AIWorkflow/AIWorkflowPanel';
 import { BiomechanicalPanel } from './components/BiomechanicalAnalytics/BiomechanicalPanel';
 import { ClinicalReportModal } from './components/ClinicalReport/ClinicalReportModal';
-import type { Examination, PatientCalibration, Point3D, PointAnalysis, PainPathAnalysis, ClinicalFinding } from './types/examination';
+import { MovementCalibrationSidebar } from './components/ClinicalWorkflow/MovementCalibrationSidebar';
+import type { Examination, PatientCalibration, Point3D, PointAnalysis, PainPathAnalysis, ClinicalFinding, TimeSeriesSample } from './types/examination';
 import type { DoctorExamDirective } from './utils/doctorExamKinematics';
 import {
   createExamination,
@@ -36,6 +37,13 @@ export const App: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [isReportOpen, setIsReportOpen] = useState<boolean>(false);
   const [selectedDoctorDirective, setSelectedDoctorDirective] = useState<DoctorExamDirective>('STAND_NEUTRAL');
+  const [languageMode, setLanguageMode] = useState<'hi' | 'en'>('hi');
+  const [liveMeshFrame, setLiveMeshFrame] = useState<TimeSeriesSample | null>(null);
+  const [liveMeshFrameIdx, setLiveMeshFrameIdx] = useState<number>(0);
+
+  const pathAbortRef = useRef<AbortController | null>(null);
+  const pathDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pathPromiseRef = useRef<Promise<PainPathAnalysis | null> | null>(null);
 
   // Always start fresh on page load waiting for operator 3D pain point selection
   useEffect(() => {
@@ -54,30 +62,49 @@ export const App: React.FC = () => {
     setSelectedPoints(updatedPoints);
     setSelectedPoint(point);
 
-    try {
-      const pathReq = updatedPoints.map((p) => ({
-        point: { x: p.x, y: p.y, z: p.z },
-        normal: p.normal,
-      }));
-      const analysis = await analyzePainPath(
-        pathReq,
-        selectionMode,
-        affectedSide,
-        patientCalibration
-      );
-      setPainPathAnalysis(analysis);
-      if (analysis.primary_region) {
-        setSelectedRegion(analysis.primary_region);
-      }
-      if (analysis.affected_side && analysis.affected_side !== 'BILATERAL') {
-        setAffectedSide(analysis.affected_side as 'RIGHT' | 'LEFT');
-      }
-      if (analysis.points_detail && analysis.points_detail.length > 0) {
-        setPointAnalysis(analysis.points_detail[0]);
-      }
-    } catch (err) {
-      console.error('Failed to analyze pain path:', err);
-    }
+    if (pathDebounceRef.current) clearTimeout(pathDebounceRef.current);
+    if (pathAbortRef.current) pathAbortRef.current.abort();
+
+    const controller = new AbortController();
+    pathAbortRef.current = controller;
+
+    pathPromiseRef.current = new Promise<PainPathAnalysis | null>((resolve) => {
+      pathDebounceRef.current = setTimeout(async () => {
+        try {
+          const pathReq = updatedPoints.map((p) => ({
+            point: { x: p.x, y: p.y, z: p.z },
+            normal: p.normal,
+          }));
+          const analysis = await analyzePainPath(
+            pathReq,
+            selectionMode,
+            affectedSide,
+            patientCalibration,
+            controller.signal
+          );
+          if (controller.signal.aborted) {
+            resolve(null);
+            return;
+          }
+          setPainPathAnalysis(analysis);
+          if (analysis.primary_region) {
+            setSelectedRegion(analysis.primary_region);
+          }
+          if (analysis.affected_side && analysis.affected_side !== 'BILATERAL') {
+            setAffectedSide(analysis.affected_side as 'RIGHT' | 'LEFT');
+          }
+          if (analysis.points_detail && analysis.points_detail.length > 0) {
+            setPointAnalysis(analysis.points_detail[0]);
+          }
+          resolve(analysis);
+        } catch (err: any) {
+          if (err?.name !== 'AbortError') {
+            console.error('Failed to analyze pain path:', err);
+          }
+          resolve(null);
+        }
+      }, 300);
+    });
   };
 
   const handleUndoPoint = async () => {
@@ -153,8 +180,19 @@ export const App: React.FC = () => {
     try {
       const pointToUse = data.selected_point !== undefined ? data.selected_point : selectedPoint;
       const pointsToUse = data.selected_points !== undefined && data.selected_points !== null ? data.selected_points : selectedPoints;
-      const analysisToUse = data.point_analysis !== undefined ? data.point_analysis : pointAnalysis;
-      const pathAnalysisToUse = data.pain_path_analysis !== undefined ? data.pain_path_analysis : painPathAnalysis;
+      let analysisToUse = data.point_analysis !== undefined ? data.point_analysis : pointAnalysis;
+      let pathAnalysisToUse = data.pain_path_analysis !== undefined ? data.pain_path_analysis : painPathAnalysis;
+
+      // Reuse in-flight debounced path analysis instead of issuing a second duplicate LLM request
+      if (!pathAnalysisToUse && pathPromiseRef.current && pointsToUse && pointsToUse.length > 0) {
+        const awaitedPath = await pathPromiseRef.current;
+        if (awaitedPath) {
+          pathAnalysisToUse = awaitedPath;
+          if (!analysisToUse && awaitedPath.points_detail?.length) {
+            analysisToUse = awaitedPath.points_detail[0];
+          }
+        }
+      }
 
       const newExam = await createExamination({
         patient_id: data.patient_id,
@@ -272,8 +310,9 @@ export const App: React.FC = () => {
   };
 
   const handleValidateMeasurement = async (
-    decision: 'ACCEPT' | 'REJECT' | 'UNCERTAIN',
-    reason: string
+    decision: 'ACCEPT' | 'CORRECT' | 'REJECT' | 'UNCERTAIN',
+    reason: string,
+    corrections?: Record<string, any>
   ) => {
     if (!examination) return;
     setIsSubmitting(true);
@@ -283,6 +322,7 @@ export const App: React.FC = () => {
         decision,
         reason,
         measurement_id: latestMeasId,
+        corrections,
       });
       setExamination(res.examination);
     } catch (err: any) {
@@ -418,7 +458,7 @@ export const App: React.FC = () => {
               className="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold rounded-xl shadow-md transition-colors cursor-pointer"
             >
               <FileText className="w-3.5 h-3.5" />
-              Structured Clinical Report
+              Clinical Report
             </button>
           )}
 
@@ -434,10 +474,23 @@ export const App: React.FC = () => {
 
       {/* --- MAIN SPLIT WORKSPACE (GUARANTEED FLEXBOX SIDE-BY-SIDE) --- */}
       <main className="exam-workspace">
-        {/* LEFT COLUMN: AI Controller (Fixed ~460px width) */}
+        {/* LEFT-OF-RECORD SIDEBAR: Recorded Body Movements & All Calibration Parameters */}
+        {(effectiveCalibration || examination) && (
+          <MovementCalibrationSidebar
+            patientCalibration={effectiveCalibration}
+            examination={examination}
+            liveFrame={liveMeshFrame}
+            liveFrameIdx={liveMeshFrameIdx}
+            languageMode={languageMode}
+          />
+        )}
+
+        {/* RECORD VIDEO & AI CONTROLLER COLUMN */}
         <div className="exam-left-panel">
           <AIWorkflowPanel
             examination={examination}
+            languageMode={languageMode}
+            onChangeLanguageMode={setLanguageMode}
             patientCalibration={effectiveCalibration}
             activeDoctorDirective={selectedDoctorDirective}
             onSelectDoctorDirective={setSelectedDoctorDirective}
@@ -492,6 +545,10 @@ export const App: React.FC = () => {
               pointAnalysis={pointAnalysis || examination?.point_analysis}
               painPathAnalysis={painPathAnalysis || examination?.pain_path_analysis}
               onApplyClinicalFinding={handleApplyClinicalFinding}
+              onFrameChange={(frame, idx) => {
+                setLiveMeshFrame(frame);
+                setLiveMeshFrameIdx(idx);
+              }}
               onSelectPoint={(pt, analysis) => {
                 setSelectedPoint(pt);
                 if (analysis) {
@@ -505,7 +562,9 @@ export const App: React.FC = () => {
               onClearPoints={handleClearPoints}
               onStartPointExam={async (pt, analysis) => {
                 setSelectedPoint(pt);
-                setPointAnalysis(analysis);
+                if (analysis && analysis.anatomical_structures) {
+                  setPointAnalysis(analysis);
+                }
                 const targetRegion = painPathAnalysis?.primary_region || analysis?.region_id || selectedRegion || 'LUMBAR_SPINE';
                 const targetSide = painPathAnalysis?.affected_side && painPathAnalysis.affected_side !== 'BILATERAL'
                   ? (painPathAnalysis.affected_side as 'RIGHT' | 'LEFT')
@@ -522,7 +581,7 @@ export const App: React.FC = () => {
                   affected_side: targetSide as 'RIGHT' | 'LEFT',
                   selected_point: pt,
                   selected_points: pointsToSend,
-                  point_analysis: analysis,
+                  point_analysis: analysis?.clinical_decisions ? analysis : null,
                   pain_path_analysis: painPathAnalysis || undefined,
                 });
               }}

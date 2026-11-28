@@ -147,6 +147,7 @@ class BiomechanicalMeasurement(Base):
     # Trajectory & Landmark Data for 3D Mesh Overlay
     timeseries_data = Column(JSON, nullable=True) # [{t: float, angle: float, hip: [x,y,z], knee: [x,y,z], ankle: [x,y,z], conf: float}]
     quality_warnings = Column(JSON, nullable=True) # ["Partial occlusion between 1.2s-1.8s", "Non-optimal sagittal angle"]
+    kinematic_profile = Column(JSON, nullable=True) # {body_movements: [...], calibration_parameters: {...}}
     
     calculated_at = Column(DateTime, default=datetime.utcnow)
     

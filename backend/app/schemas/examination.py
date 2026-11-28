@@ -120,6 +120,7 @@ class BiomechanicalMeasurementSchema(BaseModel):
     quality_rating: str
     timeseries_data: Optional[List[Dict[str, Any]]] = None
     quality_warnings: Optional[List[str]] = None
+    kinematic_profile: Optional[Dict[str, Any]] = None
     calculated_at: datetime
 
     class Config:

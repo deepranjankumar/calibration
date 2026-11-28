@@ -5,7 +5,7 @@ from app.config import settings
 # Handle sqlite vs postgresql connection parameters
 connect_args = {}
 if settings.DATABASE_URL.startswith("sqlite"):
-    connect_args = {"check_same_thread": False}
+    connect_args = {"check_same_thread": False, "timeout": 30}
 
 engine = create_engine(
     settings.DATABASE_URL,
@@ -29,6 +29,9 @@ def init_db():
     Base.metadata.create_all(bind=engine)
     try:
         with engine.connect() as conn:
+            if settings.DATABASE_URL.startswith("sqlite"):
+                conn.execute(text("PRAGMA journal_mode=WAL;"))
+                conn.execute(text("PRAGMA busy_timeout=30000;"))
             # Migration check for examination_steps
             res_steps = conn.execute(text("PRAGMA table_info(examination_steps);")).fetchall()
             cols_steps = [r[1] for r in res_steps]
@@ -51,6 +54,12 @@ def init_db():
             for col_name, col_type in new_exam_cols.items():
                 if col_name not in cols_exams:
                     conn.execute(text(f"ALTER TABLE examinations ADD COLUMN {col_name} {col_type};"))
+
+            # Migration check for biomechanical_measurements
+            res_meas = conn.execute(text("PRAGMA table_info(biomechanical_measurements);")).fetchall()
+            cols_meas = [r[1] for r in res_meas]
+            if "kinematic_profile" not in cols_meas:
+                conn.execute(text("ALTER TABLE biomechanical_measurements ADD COLUMN kinematic_profile JSON;"))
             conn.commit()
     except Exception as e:
         print(f"[init_db] Migration notice: {e}")

@@ -42,11 +42,13 @@ export async function analyzePainPath(
   points: Array<{ point: { x: number; y: number; z: number }; normal?: { x: number; y: number; z: number } }>,
   pathType: 'POINT' | 'LINE' = 'POINT',
   affectedSide: string = 'RIGHT',
-  patientCalibration?: PatientCalibration | null
+  patientCalibration?: PatientCalibration | null,
+  signal?: AbortSignal
 ): Promise<any> {
   const response = await fetch(`${API_BASE}/examinations/analyze-pain-path`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({
       points,
       path_type: pathType,
@@ -226,9 +228,10 @@ export async function getWorkflowState(examId: string): Promise<any> {
 export async function validateMeasurement(
   examId: string,
   payload: {
-    decision: 'ACCEPT' | 'REJECT' | 'UNCERTAIN';
+    decision: 'ACCEPT' | 'CORRECT' | 'REJECT' | 'UNCERTAIN';
     reason?: string;
     measurement_id?: string;
+    corrections?: Record<string, any>;
   }
 ): Promise<{ validation: any; action_result: any; examination: Examination }> {
   const response = await fetch(`${API_BASE}/examinations/${examId}/validate-measurement`, {

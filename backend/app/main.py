@@ -13,7 +13,12 @@ from app.api.endpoints import router as exam_router
 
 
 def _warmup_ollama_background():
-    """Preloads the configured Ollama model into RAM asynchronously at server startup."""
+    """Preloads the configured Ollama model and Mithi v2 Flash TTS into RAM asynchronously at startup."""
+    try:
+        from app.services.tts_service import mithi_tts_service
+        mithi_tts_service.warmup()
+    except Exception:
+        pass
     try:
         base_url = getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
         if "localhost" in base_url or "127.0.0.1" in base_url:
@@ -65,6 +70,7 @@ app.mount("/uploads", StaticFiles(directory=str(settings.UPLOAD_DIR)), name="upl
 
 # Mount API routes
 app.include_router(exam_router, prefix=settings.API_V1_PREFIX)
+init_db()
 
 @app.get("/api/health")
 def health_check():

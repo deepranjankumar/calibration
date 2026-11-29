@@ -123,7 +123,17 @@ export interface VideoCalibrationParameters {
   calibration_confidence?: number;
 }
 
+export interface FrameShapeFeatures {
+  area_ratio: number;
+  aspect_ratio: number;
+  solidity: number;
+  centroid?: [number, number];
+  bbox?: [number, number, number, number];
+  contour?: Array<[number, number]>;
+}
+
 export interface TimeSeriesSample {
+  frame_index?: number;
   time_sec: number;
   flexion_angle_deg: number;
   confidence: number;
@@ -131,6 +141,8 @@ export interface TimeSeriesSample {
   knee?: [number, number] | null;
   ankle?: [number, number] | null;
   joint_angles?: Record<string, number> | null;
+  joint_coordinates?: Record<string, [number, number, number]> | null;
+  shape_features?: FrameShapeFeatures | null;
   frame_landmarks_3d?: Landmark3D[] | null;
 }
 

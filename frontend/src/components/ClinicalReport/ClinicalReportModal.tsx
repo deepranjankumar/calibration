@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import type { StructuredClinicalReport, FinalPrescription, MedicationPrescription, ExercisePrescription } from '../../types/examination';
 import { getStructuredReport, signOffReport, updatePrescription } from '../../services/api';
+import { formatRegionLabel } from '../../utils/regionLabel';
 import {
   X,
   FileCheck2,
@@ -885,13 +886,13 @@ export const ClinicalReportModal: React.FC<ClinicalReportModalProps> = ({
   if (!isOpen) return null;
 
   // Active prescription display
+  const formattedSideRegion = formatRegionLabel(
+    report?.patient_demographics.selected_region,
+    report?.patient_demographics.affected_side
+  );
   const activeRx: FinalPrescription = editableRx || report?.prescription || {
-    clinical_diagnosis: `${report?.patient_demographics.affected_side || ''} ${
-      report?.patient_demographics.selected_region.replace('_', ' ') || 'Musculoskeletal'
-    } Mechanical Strain / Acute Dysfunction`,
-    affected_body_part: `${report?.patient_demographics.affected_side || ''} ${
-      report?.patient_demographics.selected_region.replace('_', ' ') || 'Joint'
-    }`,
+    clinical_diagnosis: `${formattedSideRegion || 'Musculoskeletal'} Mechanical Strain / Acute Dysfunction`,
+    affected_body_part: `${formattedSideRegion || 'Joint'}`,
     severity_grade: 'Mild to Moderate',
     medications: PURNEA_BIHAR_FORMULARY.slice(0, 3),
     exercises: [
@@ -1214,7 +1215,7 @@ export const ClinicalReportModal: React.FC<ClinicalReportModalProps> = ({
                       <div>
                         <span className="text-slate-500 uppercase font-semibold text-[10px] block">Symptomatic Region</span>
                         <span className="font-bold text-cyan-300">
-                          {report.patient_demographics.affected_side} {report.patient_demographics.selected_region.replace('_', ' ')}
+                          {formatRegionLabel(report.patient_demographics.selected_region, report.patient_demographics.affected_side)}
                         </span>
                         <span className="text-[10px] text-emerald-400 font-semibold block">
                           Severity: {activeRx.severity_grade}
@@ -2010,8 +2011,7 @@ export const ClinicalReportModal: React.FC<ClinicalReportModalProps> = ({
                           Symptomatic Site
                         </span>
                         <span className="font-bold text-cyan-400">
-                          {report.patient_demographics.affected_side}{' '}
-                          {report.patient_demographics.selected_region.replace('_', ' ')}
+                          {formatRegionLabel(report.patient_demographics.selected_region, report.patient_demographics.affected_side)}
                         </span>
                       </div>
                       <div>

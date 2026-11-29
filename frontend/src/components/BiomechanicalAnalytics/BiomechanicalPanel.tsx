@@ -34,10 +34,10 @@ export const BiomechanicalPanel: React.FC<BiomechanicalPanelProps> = ({
   // Render SVG Sparkline of Angle vs Time
   const svgWidth = 320;
   const svgHeight = 75;
+  const maxPlotAngle = Math.max(60, maxFlex + 15, ...timeseries.map((pt) => pt.flexion_angle_deg));
   const points = timeseries.map((pt, i) => {
     const x = (i / Math.max(1, timeseries.length - 1)) * svgWidth;
-    // Normalize angle 0 to 140 deg
-    const y = svgHeight - (pt.flexion_angle_deg / 145) * svgHeight;
+    const y = svgHeight - Math.max(4, (pt.flexion_angle_deg / maxPlotAngle) * (svgHeight - 8));
     return `${x},${y}`;
   }).join(' ');
 

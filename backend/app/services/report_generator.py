@@ -39,6 +39,11 @@ def build_prescription_for_exam(exam: Examination) -> FinalPrescription:
     innervation = structs.get("innervation", "")
     tissue_type = structs.get("tissue_type", "Musculoskeletal")
     side = exam.affected_side or "AFFECTED"
+    part_with_side = (
+        body_part_name
+        if (side and body_part_name.lower().startswith(side.lower()))
+        else f"{side.title()} {body_part_name}"
+    )
     age = exam.patient_age or 35
 
     findings: List[ClinicalFinding] = exam.findings or []
@@ -175,7 +180,7 @@ def build_prescription_for_exam(exam: Examination) -> FinalPrescription:
         else:
             clinical_diagnosis = f"{side.title()} {p_data.get('pattern_title_hi') or p_data.get('pattern_title_en')}"
     elif has_gout:
-        clinical_diagnosis = f"{side.title()} {body_part_name} Acute Gouty Arthritis / गाउट (यूरिक एसिड जोड़ सूजन)"
+        clinical_diagnosis = f"{part_with_side} Acute Gouty Arthritis / गाउट (यूरिक एसिड जोड़ सूजन)"
     elif is_sciatica:
         clinical_diagnosis = f"{side.title()} L4-S1 Lumbar Disc Herniation with Sciatica / साइटिका (कमर से पैर तक नस दबने का तेज दर्द)"
     elif is_piriformis:
@@ -191,19 +196,19 @@ def build_prescription_for_exam(exam: Examination) -> FinalPrescription:
     elif is_calf_cramps:
         clinical_diagnosis = f"{side.title()} Gastrocnemius Nocturnal Muscle Cramps & Venous Stasis / पिंडलियों में रात की ऐंठन व भारीपन"
     elif has_radiating_neuropathy:
-        clinical_diagnosis = f"{side.title()} {body_part_name} Peripheral Neuropathy / Radiculopathy ({primary_muscle})"
+        clinical_diagnosis = f"{part_with_side} Peripheral Neuropathy / Radiculopathy ({primary_muscle})"
     elif has_acute_spasm:
-        clinical_diagnosis = f"{side.title()} {body_part_name} Acute Myofascial Strain with Paraspinal Muscular Spasm (मांसपेशी की तेज ऐंठन)"
+        clinical_diagnosis = f"{part_with_side} Acute Myofascial Strain with Paraspinal Muscular Spasm (मांसपेशी की तेज ऐंठन)"
     elif has_swelling_effusion:
-        clinical_diagnosis = f"{side.title()} {body_part_name} Joint Derangement with Reactive Synovial Effusion & Edema (जोड़ में सूजन व पानी भरना)"
+        clinical_diagnosis = f"{part_with_side} Joint Derangement with Reactive Synovial Effusion & Edema (जोड़ में सूजन व पानी भरना)"
     elif has_gi:
         clinical_diagnosis = f"Acute Enteric Water-Borne Syndrome with {body_part_name} Abdominal Colic (पेट दर्द व आंतों का संक्रमण)"
     elif has_respiratory:
         clinical_diagnosis = f"Reactive Bronchospastic Airway Irritation / Chulha Smoke Cough Syndrome (धुएं से सांस व खांसी का विकार)"
     elif has_skin:
-        clinical_diagnosis = f"{side.title()} {body_part_name} Fungal Dermatophytosis / Inflammatory Dermatosis (दाद, खाज व खुजली)"
+        clinical_diagnosis = f"{part_with_side} Fungal Dermatophytosis / Inflammatory Dermatosis (दाद, खाज व खुजली)"
     else:
-        clinical_diagnosis = f"{side.title()} {body_part_name} Acute Mechanical Dysfunction & Strain ({primary_muscle})"
+        clinical_diagnosis = f"{part_with_side} Acute Mechanical Dysfunction & Strain ({primary_muscle})"
 
     # 4. Automatically Prescribe Precise Medications (Purnea Regional Pharmacopeia)
     meds: List[MedicationPrescription] = []

@@ -77,6 +77,8 @@ class BiomechanicalPoseAnalyzer:
         target_joint: Optional[str] = None,
         smoothing_window: int = 5,
         angle_offset_deg: float = 0.0,
+        scale_correction: float = 1.0,
+        tilt_correction_deg: float = 0.0,
     ) -> Dict[str, Any]:
         """
         Full analysis pipeline of patient movement video.
@@ -295,12 +297,23 @@ class BiomechanicalPoseAnalyzer:
                     rad = math.radians(cur_angle)
                     p2_pt = (int(vertex_pt[0] - 80 * math.sin(rad - math.pi / 2)), int(vertex_pt[1] + 80 * math.cos(rad - math.pi / 2)))
 
+            # Parallel Branch A: Person Segmentation -> Binary Silhouette -> Shape Features (BEFORE frame append)
+            seg_contour_pts = None
+            frame_shape_feat: Optional[Dict[str, Any]] = None
+            if result is not None and getattr(result, "segmentation_masks", None):
+                try:
+                    seg_obj = result.segmentation_masks[0]
+                    seg_arr = seg_obj.numpy_view() if hasattr(seg_obj, "numpy_view") else np.array(seg_obj)
+                    frame_shape_feat, seg_contour_pts = self._extract_silhouette_shape_features(seg_arr, width, height)
+                except Exception:
+                    frame_shape_feat = None
+
             if detected:
                 raw_flexion_angles.append(cur_angle)
                 confidences.append(cur_conf)
                 timestamps.append(timestamp_sec)
 
-                # Extract 3D landmarks for this frame (normalized for Three.js playback)
+                # Parallel Branch B: Pose Estimation -> Skeleton Landmarks -> Joint Coordinates
                 frame_lms = []
                 if not is_demo and result and result.pose_landmarks and len(result.pose_landmarks) > 0:
                     lms_det = result.pose_landmarks[0]
@@ -313,21 +326,16 @@ class BiomechanicalPoseAnalyzer:
                         initial_mid_x = mid_h_x
                         initial_mid_y = mid_h_y
 
-                    # Metric forward displacement towards camera as patient walks forward (scale increases)
                     z_disp = round(float((torso_dist - initial_torso_dist) / max(0.05, initial_torso_dist) * 1.5), 3)
-                    # Lateral displacement across the room floor
                     x_disp = round(float((mid_h_x - (initial_mid_x or mid_h_x)) * 1.6), 3)
-
                     torso_scale = 0.52 / torso_dist
 
-                    # Check for 3D world landmarks from MediaPipe (metric scale in meters)
                     has_world = bool(getattr(result, "pose_world_landmarks", None) and len(result.pose_world_landmarks) > 0)
                     world_lms = result.pose_world_landmarks[0] if has_world else None
 
                     for idx_lm, lm_obj in enumerate(lms_det):
                         if world_lms and idx_lm < len(world_lms):
                             w_lm = world_lms[idx_lm]
-                            # World landmarks are metric with pelvis as origin (x=right, y=down, z=depth)
                             frame_lms.append({
                                 "id": idx_lm,
                                 "x": round(float(w_lm.x + x_disp), 3),
@@ -343,41 +351,32 @@ class BiomechanicalPoseAnalyzer:
                                 "z": round(float(-lm_obj.z * torso_scale + z_disp), 3),
                                 "visibility": round(float(getattr(lm_obj, "visibility", 1.0) or 0.8), 2)
                             })
+                    if frame_shape_feat is None:
+                        frame_shape_feat = self._silhouette_from_2d_landmarks(lms_det)
                 else:
                     frame_lms = self._generate_simulated_frame_landmarks(
                         cur_angle, side, movement_type=str(movement_type or movement_plane or ""), timestamp_sec=timestamp_sec
                     )
+                    if frame_shape_feat is None:
+                        frame_shape_feat = self._silhouette_from_3d_landmarks(frame_lms)
 
-                # Retain all frames for full-video 3D mesh replication (downsampling only if video exceeds 600 frames)
+                if frame_shape_feat:
+                    shape_features_frames.append(frame_shape_feat)
+
+                # Retain all frames (downsampling only if >600 frames)
                 should_sample = True if frame_idx < 600 else (frame_idx % 2 == 0)
                 if should_sample:
                     timeseries_records.append({
+                        "frame_index": frame_idx,
                         "time_sec": round(timestamp_sec, 2),
                         "flexion_angle_deg": round(cur_angle, 1),
                         "confidence": round(cur_conf, 2),
                         "hip": [round(float(p1_pt[0] / width), 3), round(float(p1_pt[1] / height), 3)] if p1_pt else None,
                         "knee": [round(float(vertex_pt[0] / width), 3), round(float(vertex_pt[1] / height), 3)] if vertex_pt else None,
                         "ankle": [round(float(p2_pt[0] / width), 3), round(float(p2_pt[1] / height), 3)] if p2_pt else None,
+                        "shape_features": frame_shape_feat,
                         "frame_landmarks_3d": frame_lms
                     })
-
-            # Branch A: Person Segmentation -> Binary Silhouette -> Shape Features
-            seg_contour_pts = None
-            if result is not None and getattr(result, "segmentation_masks", None):
-                try:
-                    seg_obj = result.segmentation_masks[0]
-                    seg_arr = seg_obj.numpy_view() if hasattr(seg_obj, "numpy_view") else np.array(seg_obj)
-                    shape_feat, seg_contour_pts = self._extract_silhouette_shape_features(seg_arr, width, height)
-                    if shape_feat:
-                        shape_features_frames.append(shape_feat)
-                except Exception:
-                    pass
-            elif is_demo and p1_pt and p2_pt:
-                shape_features_frames.append({
-                    "area_ratio": 0.24,
-                    "aspect_ratio": round(height / max(1.0, width * 0.45), 2),
-                    "solidity": 0.86,
-                })
 
             if detected and p1_pt and vertex_pt:
                 cx_cur = float((p1_pt[0] + vertex_pt[0]) * 0.5)
@@ -494,12 +493,27 @@ class BiomechanicalPoseAnalyzer:
         if max_angle < 115.0:
             quality_warnings.append(f"Marked active flexion restriction: Maximum flexion achieved is {max_angle:.1f}° (normal active flexion is 130°-145°).")
 
-        # Ensure continuous, fluid kinematics dataset (at least 36 frames) for seamless 3D mesh replication
+        # Ensure continuous, fluid kinematics dataset (at least 36 frames) across ALL frames
         timeseries_records = self._ensure_smooth_timeseries_dataset(
             timeseries_records,
             movement_type=str(movement_type or movement_plane or ""),
             side=side,
             target_count=36
+        )
+
+        # Full-Video Pass: Calculate Actual Calibration Across ALL Frames & Reconstruct Fresh Patient 3D Movement
+        global_calib = self._reconstruct_fresh_calibrated_movement(
+            timeseries_records=timeseries_records,
+            fps=fps,
+            width=width,
+            height=height,
+            frames_total=frame_idx,
+            frames_tracked=max(valid_frame_count, len(timeseries_records)),
+            mean_confidence=round(mean_confidence, 2),
+            occlusion_detected=occlusion_ratio > 0.15,
+            smoothing_window=win,
+            scale_correction=scale_correction,
+            tilt_correction_deg=tilt_correction_deg,
         )
 
         frames_tracked_out = max(valid_frame_count, len(timeseries_records))
@@ -522,6 +536,7 @@ class BiomechanicalPoseAnalyzer:
             quality_rating=quality_rating,
             primary_rom=round(rom, 1),
             peak_velocity=round(peak_velocity, 1),
+            global_calib=global_calib,
         )
 
         return {
@@ -540,8 +555,8 @@ class BiomechanicalPoseAnalyzer:
         }
 
     @staticmethod
-    def _extract_silhouette_shape_features(seg_mask: np.ndarray, width: int, height: int) -> Tuple[Optional[Dict[str, float]], Any]:
-        """Converts MediaPipe person segmentation probability mask -> Binary Silhouette -> Shape Features."""
+    def _extract_silhouette_shape_features(seg_mask: np.ndarray, width: int, height: int) -> Tuple[Optional[Dict[str, Any]], Any]:
+        """Converts MediaPipe person segmentation probability mask -> Binary Silhouette -> Shape Features & 24-pt contour."""
         binary = (np.squeeze(seg_mask) > 0.5).astype(np.uint8) * 255
         if binary.shape[0] != height or binary.shape[1] != width:
             binary = cv2.resize(binary, (width, height), interpolation=cv2.INTER_NEAREST)
@@ -554,11 +569,236 @@ class BiomechanicalPoseAnalyzer:
             return None, None
         x, y, bw, bh = cv2.boundingRect(largest)
         hull_area = float(cv2.contourArea(cv2.convexHull(largest))) or area
+        moments = cv2.moments(largest)
+        cx = (moments["m10"] / moments["m00"]) / max(1.0, float(width)) if moments["m00"] > 0 else (x + bw * 0.5) / width
+        cy = (moments["m01"] / moments["m00"]) / max(1.0, float(height)) if moments["m00"] > 0 else (y + bh * 0.5) / height
+        pts_flat = largest.reshape(-1, 2)
+        step = max(1, len(pts_flat) // 24)
+        poly = [[round(float(p[0]) / max(1.0, width), 3), round(float(p[1]) / max(1.0, height), 3)] for p in pts_flat[::step][:24]]
         return {
             "area_ratio": round(area / max(1.0, float(width * height)), 3),
             "aspect_ratio": round(bh / max(1.0, float(bw)), 2),
             "solidity": round(area / max(1.0, hull_area), 3),
+            "centroid": [round(float(cx), 3), round(float(cy), 3)],
+            "bbox": [round(x / width, 3), round(y / height, 3), round(bw / width, 3), round(bh / height, 3)],
+            "contour": poly,
         }, [largest]
+
+    @staticmethod
+    def _silhouette_from_2d_landmarks(lms_det: Any) -> Dict[str, Any]:
+        """Fallback normalized binary silhouette hull from 2D pose landmarks when segmentation mask is unavailable."""
+        ring_ids = [0, 12, 14, 16, 24, 26, 28, 32, 31, 27, 25, 23, 15, 13, 11]
+        pts = [[round(float(lms_det[i].x), 3), round(float(lms_det[i].y), 3)] for i in ring_ids if i < len(lms_det)]
+        if len(pts) < 4:
+            return {"area_ratio": 0.22, "aspect_ratio": 2.4, "solidity": 0.85}
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        bw = max(0.05, max(xs) - min(xs))
+        bh = max(0.10, max(ys) - min(ys))
+        return {
+            "area_ratio": round(min(0.65, bw * bh * 0.62), 3),
+            "aspect_ratio": round(bh / bw, 2),
+            "solidity": 0.84,
+            "centroid": [round(float(np.mean(xs)), 3), round(float(np.mean(ys)), 3)],
+            "bbox": [round(min(xs), 3), round(min(ys), 3), round(bw, 3), round(bh, 3)],
+            "contour": pts,
+        }
+
+    @staticmethod
+    def _silhouette_from_3d_landmarks(frame_lms: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Projects 3D reconstructed pose into normalized [0..1] silhouette contour when raw 2D mask isn't present."""
+        lm_map = {int(lm["id"]): lm for lm in frame_lms if "id" in lm}
+        ring_ids = [0, 12, 14, 16, 24, 26, 28, 32, 31, 27, 25, 23, 15, 13, 11]
+        raw_pts = [
+            (0.5 + float(lm_map[i]["x"]) * 0.45, 0.5 - float(lm_map[i]["y"]) * 0.45)
+            for i in ring_ids
+            if i in lm_map
+        ]
+        pts = [[round(float(np.clip(x, 0.05, 0.95)), 3), round(float(np.clip(y, 0.05, 0.95)), 3)] for x, y in raw_pts]
+        if len(pts) < 4:
+            return {"area_ratio": 0.24, "aspect_ratio": 2.4, "solidity": 0.86}
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        bw = max(0.08, max(xs) - min(xs))
+        bh = max(0.12, max(ys) - min(ys))
+        return {
+            "area_ratio": round(min(0.65, bw * bh * 0.62), 3),
+            "aspect_ratio": round(bh / bw, 2),
+            "solidity": 0.86,
+            "centroid": [round(float(np.mean(xs)), 3), round(float(np.mean(ys)), 3)],
+            "bbox": [round(min(xs), 3), round(min(ys), 3), round(bw, 3), round(bh, 3)],
+            "contour": pts,
+        }
+
+    def _reconstruct_fresh_calibrated_movement(
+        self,
+        timeseries_records: List[Dict[str, Any]],
+        fps: float,
+        width: int,
+        height: int,
+        frames_total: int,
+        frames_tracked: int,
+        mean_confidence: float,
+        occlusion_detected: bool,
+        smoothing_window: int = 5,
+        scale_correction: float = 1.0,
+        tilt_correction_deg: float = 0.0,
+    ) -> Dict[str, Any]:
+        """
+        Inspects ALL extracted frames to compute actual median anthropometric & camera calibration parameters,
+        applies temporal smoothing across all 33 landmark trajectories, enforces rigid calibrated bone lengths,
+        and reconstructs a fresh calibrated 3D movement sequence.
+        """
+        seg_defs = [
+            ("sh_w", 11, 12, 0.30, 0.58),
+            ("hip_w", 23, 24, 0.24, 0.46),
+            ("r_thigh", 24, 26, 0.32, 0.52),
+            ("l_thigh", 23, 25, 0.32, 0.52),
+            ("r_shin", 26, 28, 0.32, 0.50),
+            ("l_shin", 25, 27, 0.32, 0.50),
+            ("r_uarm", 12, 14, 0.22, 0.38),
+            ("l_uarm", 11, 13, 0.22, 0.38),
+            ("r_farm", 14, 16, 0.20, 0.34),
+            ("l_farm", 13, 15, 0.20, 0.34),
+        ]
+        dist_samples: Dict[str, List[float]] = {k: [] for k, *_ in seg_defs}
+        dist_samples["torso_h"] = []
+        sh_x_spans: List[float] = []
+        sh_z_spans: List[float] = []
+        tilt_samples: List[float] = []
+        bbox_heights_px: List[float] = []
+
+        frame_maps: List[Dict[int, np.ndarray]] = []
+        for rec in timeseries_records:
+            lms = rec.get("frame_landmarks_3d") or []
+            lm_map = {
+                int(lm.get("id", idx)): np.array([float(lm["x"]), float(lm["y"]), float(lm["z"])], dtype=float)
+                for idx, lm in enumerate(lms)
+                if "x" in lm and "y" in lm and "z" in lm
+            }
+            frame_maps.append(lm_map)
+            for k, i1, i2, _, _ in seg_defs:
+                if i1 in lm_map and i2 in lm_map:
+                    dist_samples[k].append(float(np.linalg.norm(lm_map[i1] - lm_map[i2])))
+            if all(idx in lm_map for idx in (11, 12, 23, 24)):
+                mid_sh = 0.5 * (lm_map[11] + lm_map[12])
+                mid_hip = 0.5 * (lm_map[23] + lm_map[24])
+                dist_samples["torso_h"].append(float(np.linalg.norm(mid_sh - mid_hip)))
+                sh_x_spans.append(abs(float(lm_map[11][0] - lm_map[12][0])))
+                sh_z_spans.append(abs(float(lm_map[11][2] - lm_map[12][2])))
+                tilt_samples.append(math.degrees(math.atan2(mid_sh[0] - mid_hip[0], max(0.1, mid_sh[1] - mid_hip[1]))))
+            sf = rec.get("shape_features") or {}
+            bbox = sf.get("bbox")
+            if isinstance(bbox, list) and len(bbox) >= 4 and bbox[3] > 0.05:
+                bbox_heights_px.append(float(bbox[3]) * height)
+
+        sc = float(np.clip(scale_correction or 1.0, 0.75, 1.30))
+
+        def _med(key: str, default: float, lo: float, hi: float) -> float:
+            vals = dist_samples.get(key) or []
+            raw = float(np.median(vals)) if vals else default
+            return round(float(np.clip(raw * sc, lo * sc, hi * sc)), 3)
+
+        sh_w = _med("sh_w", 0.42, 0.30, 0.58)
+        hip_w = _med("hip_w", 0.34, 0.24, 0.46)
+        torso_h = _med("torso_h", 0.52, 0.40, 0.70)
+        r_thigh = _med("r_thigh", 0.42, 0.32, 0.52)
+        l_thigh = _med("l_thigh", 0.42, 0.32, 0.52)
+        r_shin = _med("r_shin", 0.41, 0.32, 0.50)
+        l_shin = _med("l_shin", 0.41, 0.32, 0.50)
+        r_uarm = _med("r_uarm", 0.28, 0.22, 0.38)
+        l_uarm = _med("l_uarm", 0.28, 0.22, 0.38)
+        r_farm = _med("r_farm", 0.25, 0.20, 0.34)
+        l_farm = _med("l_farm", 0.25, 0.20, 0.34)
+
+        est_height_cm = round(float(np.clip((torso_h + 0.5 * (r_thigh + l_thigh) + 0.5 * (r_shin + l_shin) + 0.35) * 100.0, 140.0, 210.0)), 1)
+        med_sh_x = float(np.median(sh_x_spans)) if sh_x_spans else 0.35
+        med_sh_z = float(np.median(sh_z_spans)) if sh_z_spans else 0.10
+        cam_view = "FRONTAL" if med_sh_x >= max(0.15, med_sh_z * 1.4) else "SAGITTAL"
+        med_tilt = round(float(np.median(tilt_samples)) + float(tilt_correction_deg or 0.0), 1) if tilt_samples else round(float(tilt_correction_deg or 0.0), 1)
+        med_px_h = float(np.median(bbox_heights_px)) if bbox_heights_px else height * 0.72
+        px_scale = round((est_height_cm / 100.0) / max(80.0, med_px_h), 5)
+
+        # Apply temporal smoothing to ALL 33 landmarks across all frames before rigid calibrated reconstruction
+        n_frames = len(timeseries_records)
+        if n_frames >= 3:
+            for lm_id in range(33):
+                xs = [fm[lm_id][0] for fm in frame_maps if lm_id in fm]
+                if len(xs) == n_frames:
+                    ys = [fm[lm_id][1] for fm in frame_maps]
+                    zs = [fm[lm_id][2] for fm in frame_maps]
+                    sxs = self.smooth_signal(xs, window_size=smoothing_window)
+                    sys_ = self.smooth_signal(ys, window_size=smoothing_window)
+                    szs = self.smooth_signal(zs, window_size=smoothing_window)
+                    for fi in range(n_frames):
+                        frame_maps[fi][lm_id] = np.array([sxs[fi], sys_[fi], szs[fi]], dtype=float)
+
+        # Reconstruct fresh calibrated movement enforcing calibrated bone lengths & practitioner tilt fix
+        tilt_rad = math.radians(float(tilt_correction_deg or 0.0))
+        cos_t, sin_t = math.cos(tilt_rad), math.sin(tilt_rad)
+        bone_chains = [
+            (24, 26, r_thigh), (26, 28, r_shin),
+            (23, 25, l_thigh), (25, 27, l_shin),
+            (12, 14, r_uarm), (14, 16, r_farm),
+            (11, 13, l_uarm), (13, 15, l_farm),
+        ]
+
+        for fi, fm in enumerate(frame_maps):
+            if not fm:
+                continue
+            if abs(tilt_rad) > 1e-4 and 23 in fm and 24 in fm:
+                piv = 0.5 * (fm[23] + fm[24])
+                for lm_id, vec in list(fm.items()):
+                    dx, dy = vec[0] - piv[0], vec[1] - piv[1]
+                    fm[lm_id] = np.array([piv[0] + dx * cos_t - dy * sin_t, piv[1] + dx * sin_t + dy * cos_t, vec[2]], dtype=float)
+
+            # Enforce calibrated rigid segment lengths along parent->child direction across every frame
+            if sc != 1.0 or len(frame_maps) >= 5:
+                for p_id, c_id, target_len in bone_chains:
+                    if p_id in fm and c_id in fm:
+                        diff = fm[c_id] - fm[p_id]
+                        cur_l = float(np.linalg.norm(diff))
+                        if cur_l > 0.03:
+                            fm[c_id] = fm[p_id] + (diff / cur_l) * target_len
+
+            updated_lms = []
+            for idx_lm, orig in enumerate(timeseries_records[fi].get("frame_landmarks_3d") or []):
+                lid = int(orig.get("id", idx_lm))
+                vec = fm.get(lid)
+                if vec is not None:
+                    updated_lms.append({
+                        "id": lid,
+                        "x": round(float(vec[0]), 3),
+                        "y": round(float(vec[1]), 3),
+                        "z": round(float(vec[2]), 3),
+                        "visibility": orig.get("visibility", 0.85),
+                    })
+                else:
+                    updated_lms.append(orig)
+            timeseries_records[fi]["frame_index"] = fi
+            timeseries_records[fi]["frame_landmarks_3d"] = updated_lms
+            if timeseries_records[fi].get("shape_features") is None:
+                timeseries_records[fi]["shape_features"] = self._silhouette_from_3d_landmarks(updated_lms)
+
+        return {
+            "video_fps": round(float(fps), 1),
+            "video_resolution": f"{width}x{height}",
+            "frames_total": int(frames_total),
+            "frames_tracked": int(frames_tracked),
+            "mean_confidence": float(mean_confidence),
+            "occlusion_detected": bool(occlusion_detected),
+            "smoothing_window": smoothing_window,
+            "shoulder_width_m": sh_w,
+            "hip_width_m": hip_w,
+            "torso_height_m": torso_h,
+            "right_thigh_length_m": r_thigh,
+            "right_shin_length_m": r_shin,
+            "estimated_height_cm": est_height_cm,
+            "scale_m_per_px": px_scale,
+            "camera_view_angle": cam_view,
+            "camera_tilt_deg": med_tilt,
+            "perspective_depth_ratio": round(med_sh_z / max(0.05, med_sh_x), 2),
+        }
 
     @staticmethod
     def _validate_and_correct_angles(angles: List[float], confidences: List[float]) -> Tuple[List[float], int]:
@@ -594,24 +834,29 @@ class BiomechanicalPoseAnalyzer:
         quality_rating: str = "HIGH",
         primary_rom: float = 0.0,
         peak_velocity: float = 0.0,
+        global_calib: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Extracts per-frame smoothed angles across all 12 body joints, bilateral symmetry, calibration, and pipeline stages."""
+        """Extracts per-frame angles & joint coordinates across all 12 joints, symmetry, calibration, and pipeline stages."""
         joint_specs = [
             ("CERVICAL_NECK", "Cervical / Neck", "गर्दन (Cervical)", (11, 0, 12), "neck"),
             ("LUMBAR_SPINE", "Lumbar Spine / Trunk", "कमर और रीढ़ (Lumbar)", (12, 24, 26), "flex"),
-            ("RIGHT_SHOULDER", "Right Shoulder", "दायां कंधा", (24, 12, 14), "flex"),
-            ("LEFT_SHOULDER", "Left Shoulder", "बायां कंधा", (23, 11, 13), "flex"),
+            ("RIGHT_SHOULDER", "Right Shoulder", "दायां कंधा", (24, 12, 14), "shoulder"),
+            ("LEFT_SHOULDER", "Left Shoulder", "बायां कंधा", (23, 11, 13), "shoulder"),
             ("RIGHT_ELBOW", "Right Elbow", "दायां कोहनी", (12, 14, 16), "flex"),
             ("LEFT_ELBOW", "Left Elbow", "बायां कोहनी", (11, 13, 15), "flex"),
             ("RIGHT_HIP", "Right Hip", "दायां कूल्हा", (12, 24, 26), "flex"),
             ("LEFT_HIP", "Left Hip", "बायां कूल्हा", (11, 23, 25), "flex"),
             ("RIGHT_KNEE", "Right Knee", "दायां घुटना", (24, 26, 28), "flex"),
             ("LEFT_KNEE", "Left Knee", "बायां घुटना", (23, 25, 27), "flex"),
-            ("RIGHT_ANKLE", "Right Ankle", "दायां टखना", (26, 28, 32), "flex"),
-            ("LEFT_ANKLE", "Left Ankle", "बायां टखना", (25, 27, 31), "flex"),
+            ("RIGHT_ANKLE", "Right Ankle", "दायां टखना", (26, 28, 32), "ankle"),
+            ("LEFT_ANKLE", "Left Ankle", "बायां टखना", (25, 27, 31), "ankle"),
         ]
+        named_joint_ids = {
+            "NOSE": 0, "L_SHOULDER": 11, "R_SHOULDER": 12, "L_ELBOW": 13, "R_ELBOW": 14,
+            "L_WRIST": 15, "R_WRIST": 16, "L_HIP": 23, "R_HIP": 24,
+            "L_KNEE": 25, "R_KNEE": 26, "L_ANKLE": 27, "R_ANKLE": 28,
+        }
         series_by_joint: Dict[str, List[float]] = {spec[0]: [] for spec in joint_specs}
-        first_valid_map: Optional[Dict[int, np.ndarray]] = None
 
         for rec in timeseries_records:
             lms = rec.get("frame_landmarks_3d") or []
@@ -620,8 +865,11 @@ class BiomechanicalPoseAnalyzer:
                 for idx, lm in enumerate(lms)
                 if "x" in lm and "y" in lm and "z" in lm
             }
-            if first_valid_map is None and len(lm_by_id) >= 29:
-                first_valid_map = lm_by_id
+            rec["joint_coordinates"] = {
+                jname: [round(float(lm_by_id[jid][0]), 3), round(float(lm_by_id[jid][1]), 3), round(float(lm_by_id[jid][2]), 3)]
+                for jname, jid in named_joint_ids.items()
+                if jid in lm_by_id
+            }
 
             frame_angles: Dict[str, float] = {}
             for jid, _, _, (i1, iv, i2), mode in joint_specs:
@@ -630,6 +878,11 @@ class BiomechanicalPoseAnalyzer:
                         sh_mid = 0.5 * (lm_by_id[11] + lm_by_id[12])
                         sh_w = max(0.08, float(np.linalg.norm(lm_by_id[11] - lm_by_id[12])))
                         deg = float(min(90.0, max(0.0, abs(lm_by_id[0][0] - sh_mid[0]) / (0.5 * sh_w) * 75.0)))
+                    elif mode == "shoulder":
+                        deg = float(self.calculate_angle_3d(lm_by_id[i1], lm_by_id[iv], lm_by_id[i2]))
+                    elif mode == "ankle":
+                        inc = self.calculate_angle_3d(lm_by_id[i1], lm_by_id[iv], lm_by_id[i2])
+                        deg = float(abs(90.0 - inc))
                     else:
                         inc = self.calculate_angle_3d(lm_by_id[i1], lm_by_id[iv], lm_by_id[i2])
                         deg = float(max(0.0, 180.0 - inc))
@@ -684,8 +937,8 @@ class BiomechanicalPoseAnalyzer:
                 symmetry_scores[pair] = round((1.0 - abs(r_rom - l_rom) / max(r_rom, l_rom)) * 100.0, 1)
         overall_symmetry_pct = round(float(np.mean(list(symmetry_scores.values()))), 1) if symmetry_scores else 100.0
 
-        # Camera calibration parameters (Scale, angle, perspective)
-        calib: Dict[str, Any] = {
+        # Camera calibration parameters (use global multi-frame calibration across all video frames)
+        calib: Dict[str, Any] = dict(global_calib or {
             "video_fps": round(float(fps), 1),
             "video_resolution": f"{width}x{height}",
             "frames_total": int(frames_total),
@@ -693,32 +946,7 @@ class BiomechanicalPoseAnalyzer:
             "mean_confidence": float(mean_confidence),
             "occlusion_detected": bool(occlusion_detected),
             "smoothing_window": smoothing_window,
-        }
-        if first_valid_map:
-            sh_w = float(np.linalg.norm(first_valid_map[11] - first_valid_map[12]))
-            hip_w = float(np.linalg.norm(first_valid_map[23] - first_valid_map[24]))
-            mid_sh = 0.5 * (first_valid_map[11] + first_valid_map[12])
-            mid_hip = 0.5 * (first_valid_map[23] + first_valid_map[24])
-            torso_h = float(np.linalg.norm(mid_sh - mid_hip))
-            r_thigh = float(np.linalg.norm(first_valid_map[24] - first_valid_map[26]))
-            r_shin = float(np.linalg.norm(first_valid_map[26] - first_valid_map[28]))
-            sh_x_span = abs(float(first_valid_map[11][0] - first_valid_map[12][0]))
-            sh_z_span = abs(float(first_valid_map[11][2] - first_valid_map[12][2]))
-            cam_view = "FRONTAL" if sh_x_span >= max(0.15, sh_z_span * 1.4) else "SAGITTAL"
-            cam_tilt = round(float(math.degrees(math.atan2(mid_sh[0] - mid_hip[0], max(0.1, mid_sh[1] - mid_hip[1])))), 1)
-            px_scale = round(float(np.clip(sh_w, 0.30, 0.58)) / max(40.0, width * 0.25), 5)
-            calib.update({
-                "shoulder_width_m": round(float(np.clip(sh_w, 0.30, 0.58)), 3),
-                "hip_width_m": round(float(np.clip(hip_w, 0.24, 0.46)), 3),
-                "torso_height_m": round(float(np.clip(torso_h, 0.40, 0.70)), 3),
-                "right_thigh_length_m": round(r_thigh, 3),
-                "right_shin_length_m": round(r_shin, 3),
-                "estimated_height_cm": round(float(np.clip((torso_h + r_thigh + r_shin + 0.35) * 100.0, 150.0, 198.0)), 1),
-                "scale_m_per_px": px_scale,
-                "camera_view_angle": cam_view,
-                "camera_tilt_deg": cam_tilt,
-                "perspective_depth_ratio": round(sh_z_span / max(0.05, sh_x_span), 2),
-            })
+        })
 
         sf_list = shape_features_frames or []
         avg_area = round(float(np.mean([f["area_ratio"] for f in sf_list])), 3) if sf_list else 0.0

@@ -4,6 +4,7 @@ import { AIWorkflowPanel } from './components/AIWorkflow/AIWorkflowPanel';
 import { BiomechanicalPanel } from './components/BiomechanicalAnalytics/BiomechanicalPanel';
 import { ClinicalReportModal } from './components/ClinicalReport/ClinicalReportModal';
 import { MovementCalibrationSidebar } from './components/ClinicalWorkflow/MovementCalibrationSidebar';
+import { formatRegionLabel } from './utils/regionLabel';
 import type { Examination, PatientCalibration, Point3D, PointAnalysis, PainPathAnalysis, ClinicalFinding, TimeSeriesSample } from './types/examination';
 import type { DoctorExamDirective } from './utils/doctorExamKinematics';
 import {
@@ -442,7 +443,7 @@ export const App: React.FC = () => {
               <span className="font-bold text-white font-mono">{examination.patient_id}</span>
               <span className="text-slate-600">•</span>
               <span className="text-cyan-400 font-bold">
-                {examination.affected_side} {examination.selected_region.replace('_', ' ')}
+                {formatRegionLabel(examination.selected_region, examination.affected_side)}
               </span>
             </div>
           ) : (

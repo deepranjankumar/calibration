@@ -320,10 +320,16 @@ class ExaminationWorkflowEngine:
 
             # Save Biomechanical Measurement
             region_label = exam.selected_region.replace('_', ' ').title()
+            side_prefix = "" if region_label.upper().startswith((exam.affected_side or "").upper()) else f"{exam.affected_side} "
+            prefixed_joint = (
+                exam.selected_region
+                if exam.selected_region.upper().startswith(f"{(exam.affected_side or '').upper()}_")
+                else f"{exam.affected_side}_{exam.selected_region}"
+            )
             measurement = BiomechanicalMeasurement(
                 examination_id=exam.id,
                 submission_id=sub.id,
-                joint_name=f"{exam.affected_side}_{exam.selected_region}",
+                joint_name=prefixed_joint,
                 movement_type=step_def.step_id,
                 terminal_extension_deg=cv_results["terminal_extension_deg"],
                 maximum_flexion_deg=cv_results["maximum_flexion_deg"],
@@ -347,7 +353,7 @@ class ExaminationWorkflowEngine:
                 examination_id=exam.id,
                 source_category="CALCULATED_MEASUREMENT",
                 code="ACTIVE_ROM_METRICS",
-                title=f"Active Kinematics ({exam.affected_side} {region_label})",
+                title=f"Active Kinematics ({side_prefix}{region_label})",
                 description=(
                     f"Measured Terminal Position: {cv_results['terminal_extension_deg']}°. "
                     f"Maximum Flexion / Excursion: {cv_results['maximum_flexion_deg']}°. "
@@ -753,7 +759,7 @@ class ExaminationWorkflowEngine:
             # Analyze accepted video & send for next dynamic question when point/line exam still needs clarification
             is_point_exam = exam.selected_point is not None or exam.point_analysis is not None
             total_dyn_loops = sum(1 for s in exam.steps if s.step_id.startswith(("DYNAMIC_FOLLOWUP_", "VIDEO_FOLLOWUP_", "VERIFIED_FOLLOWUP_")))
-            if is_point_exam and total_dyn_loops < 4:
+            if exam.status != "COMPLETED" and is_point_exam and total_dyn_loops < 4:
                 dyn_next = self._query_next_dynamic_step(exam)
                 if dyn_next and dyn_next.get("needs_more_question") and dyn_next.get("question_en"):
                     for s in exam.steps:
@@ -811,6 +817,8 @@ class ExaminationWorkflowEngine:
                 corr_joint = corr.get("target_joint")
                 smooth_win = int(corr.get("smoothing_window") or 7)
                 angle_off = float(corr.get("angle_offset_deg") or 0.0)
+                scale_corr = float(corr.get("scale_correction") or 1.0)
+                tilt_corr = float(corr.get("tilt_correction_deg") or 0.0)
                 is_demo_src = bool(vid_path and "demo_kinematic" in Path(vid_path).name)
 
                 if vid_path and not corr.get("re_record"):
@@ -825,6 +833,8 @@ class ExaminationWorkflowEngine:
                         target_joint=corr_joint,
                         smoothing_window=smooth_win,
                         angle_offset_deg=angle_off,
+                        scale_correction=scale_corr,
+                        tilt_correction_deg=tilt_corr,
                     )
                     if sub_rec:
                         sub_rec.annotated_video_filename = annotated_name
@@ -1244,8 +1254,9 @@ class ExaminationWorkflowEngine:
             exam.clinical_summary = " ".join(lines)
         else:
             region_label = exam.selected_region.replace('_', ' ').title()
+            side_prefix = "" if region_label.upper().startswith((exam.affected_side or "").upper()) else f"{exam.affected_side} "
             lines = [
-                f"Physical Examination for {exam.patient_name} ({exam.affected_side} {region_label}) completed under {exam.protocol_name}.",
+                f"Physical Examination for {exam.patient_name} ({side_prefix}{region_label}) completed under {exam.protocol_name}.",
                 "All red-flag trauma and systemic infectious screening tests were negative.",
             ]
             

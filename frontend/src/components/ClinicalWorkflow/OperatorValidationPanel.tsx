@@ -22,7 +22,9 @@ export const OperatorValidationPanel: React.FC<OperatorValidationPanelProps> = (
   const [reason, setReason] = useState('');
   const [showCorrectOptions, setShowCorrectOptions] = useState(false);
   const [targetJoint, setTargetJoint] = useState('');
-  const [smoothingWindow, setSmoothingWindow] = useState(7);
+  const [smoothingWindow, setSmoothingWindow] = useState(5);
+  const [scaleCorrection, setScaleCorrection] = useState(1.0);
+  const [tiltCorrectionDeg, setTiltCorrectionDeg] = useState(0.0);
   const [sideOverride, setSideOverride] = useState<'RIGHT' | 'LEFT'>(
     measurement.joint_name.startsWith('LEFT') ? 'LEFT' : 'RIGHT'
   );
@@ -99,19 +101,47 @@ export const OperatorValidationPanel: React.FC<OperatorValidationPanelProps> = (
               <option value={9}>Filter: Strong (9)</option>
             </select>
           </div>
+          <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+            <label className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-300 flex items-center justify-between gap-1">
+              <span>Scale ({scaleCorrection.toFixed(2)}x)</span>
+              <input
+                type="number"
+                step="0.05"
+                min="0.80"
+                max="1.20"
+                value={scaleCorrection}
+                onChange={(e) => setScaleCorrection(Number(e.target.value) || 1.0)}
+                className="w-14 bg-slate-950 border border-slate-700 rounded px-1 text-slate-100 font-mono"
+              />
+            </label>
+            <label className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-300 flex items-center justify-between gap-1">
+              <span>Tilt Fix ({tiltCorrectionDeg}°)</span>
+              <input
+                type="number"
+                step="1"
+                min="-20"
+                max="20"
+                value={tiltCorrectionDeg}
+                onChange={(e) => setTiltCorrectionDeg(Number(e.target.value) || 0)}
+                className="w-14 bg-slate-950 border border-slate-700 rounded px-1 text-slate-100 font-mono"
+              />
+            </label>
+          </div>
           <button
             type="button"
             disabled={isSubmitting}
             onClick={() =>
-              onValidate('CORRECT', reason || 'Reprocess video with adjusted calibration/filter', {
+              onValidate('CORRECT', reason || 'Fix calibration & regenerate fresh movement', {
                 side: sideOverride,
                 target_joint: targetJoint || undefined,
                 smoothing_window: smoothingWindow,
+                scale_correction: scaleCorrection,
+                tilt_correction_deg: tiltCorrectionDeg,
               })
             }
             className="w-full py-1.5 bg-amber-600 hover:bg-amber-500 text-white font-bold rounded text-xs cursor-pointer disabled:opacity-50"
           >
-            Run Reprocess Pipeline
+            Fix Calibration & Regenerate Fresh Movement
           </button>
         </div>
       )}

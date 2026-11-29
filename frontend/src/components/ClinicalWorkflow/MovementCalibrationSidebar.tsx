@@ -28,6 +28,13 @@ export const MovementCalibrationSidebar: React.FC<MovementCalibrationSidebarProp
   const bodyMovements = kp?.body_movements || [];
   const videoCalib = kp?.calibration_parameters;
 
+  const fallbackFrame = React.useMemo(() => {
+    const ts = latest?.timeseries_data;
+    if (!ts || ts.length === 0) return null;
+    return ts.find((f) => f.joint_coordinates || f.frame_landmarks_3d?.length) || ts[0];
+  }, [latest]);
+  const activeFrame = liveFrame || fallbackFrame;
+
   const props = patientCalibration?.body_proportions;
   const detPart = patientCalibration?.detected_body_part;
 
@@ -63,7 +70,7 @@ export const MovementCalibrationSidebar: React.FC<MovementCalibrationSidebarProp
     },
     {
       label: isHi ? '3D लैंडमार्क' : 'Mesh Landmarks',
-      value: `${patientCalibration?.landmarks_3d?.length || (liveFrame?.frame_landmarks_3d?.length ?? 0)} pts`,
+      value: `${patientCalibration?.landmarks_3d?.length || (activeFrame?.frame_landmarks_3d?.length ?? 0)} pts`,
     },
   ];
 
@@ -130,7 +137,7 @@ export const MovementCalibrationSidebar: React.FC<MovementCalibrationSidebarProp
                   {isHi ? 'लाइव फ्रेम' : 'Mesh Frame'}
                 </div>
                 <div className="text-xs font-bold text-cyan-300">
-                  #{liveFrameIdx + 1} ({(liveFrame?.time_sec ?? 0).toFixed(1)}s)
+                  #{liveFrameIdx + 1} ({(activeFrame?.time_sec ?? 0).toFixed(1)}s)
                 </div>
               </div>
             </div>
@@ -138,7 +145,7 @@ export const MovementCalibrationSidebar: React.FC<MovementCalibrationSidebarProp
             {bodyMovements.length > 0 ? (
               <div className="space-y-1 max-h-64 overflow-y-auto pr-0.5">
                 {bodyMovements.map((mv) => {
-                  const liveAngle = liveFrame?.joint_angles?.[mv.joint_id];
+                  const liveAngle = activeFrame?.joint_angles?.[mv.joint_id];
                   return (
                     <div
                       key={mv.joint_id}
@@ -232,12 +239,26 @@ export const MovementCalibrationSidebar: React.FC<MovementCalibrationSidebarProp
           ))}
         </div>
       </div>
-      {/* 3. VIDEO PIPELINE STAGES (Silhouette, Calibration, Filtering, Symmetry & Assessment) */}
+      {/* 3. VIDEO PIPELINE STAGES & PER-FRAME BINARY SILHOUETTE + JOINT COORDS */}
       {kp?.pipeline_stages && (
         <div className="bg-slate-900/90 border border-cyan-500/40 rounded-xl p-2.5 space-y-1.5 text-[10px]">
-          <div className="font-bold uppercase tracking-wider text-cyan-300 border-b border-slate-800 pb-1">
-            {isHi ? 'वीडियो विश्लेषण पाइपलाइन' : 'Video Pipeline Stages'}
+          <div className="font-bold uppercase tracking-wider text-cyan-300 border-b border-slate-800 pb-1 flex items-center justify-between">
+            <span>{isHi ? 'वीडियो विश्लेषण पाइपलाइन' : 'Video Pipeline & Frame'}</span>
+            {activeFrame && <span className="font-mono text-[9px] text-amber-300">F#{liveFrameIdx + 1}</span>}
           </div>
+          {activeFrame?.joint_coordinates && (
+            <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-1.5 font-mono text-[9px] text-slate-300 space-y-0.5">
+              <div className="text-cyan-400 font-bold uppercase">
+                {isHi ? 'फ्रेम संयुक्त निर्देशांक (m):' : 'Frame Joint Coordinates (m):'}
+              </div>
+              {Object.entries(activeFrame.joint_coordinates).slice(0, 6).map(([jn, xyz]) => (
+                <div key={jn} className="flex justify-between">
+                  <span className="text-slate-400">{jn}</span>
+                  <span>[{xyz[0].toFixed(2)}, {xyz[1].toFixed(2)}, {xyz[2].toFixed(2)}]</span>
+                </div>
+              ))}
+            </div>
+          )}
           {kp.pipeline_stages.movement_assessment?.summary && (
             <div className="bg-slate-950 border border-emerald-500/40 rounded-lg px-2 py-1 font-mono text-emerald-300">
               {kp.pipeline_stages.movement_assessment.summary}
